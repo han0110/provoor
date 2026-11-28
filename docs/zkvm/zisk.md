@@ -11,18 +11,21 @@
 
 ## Up and down
 
-`up` runs these steps in order and stops at the first failure, such as a vk mismatch. A running container stays as it is, so run `down` first to apply a change.
+`up` runs these steps in order and stops at the first failure, such as a vk mismatch. A running container with the same specification stays as it is. A running container with another specification stops `up` with an error, so run `down` first to apply a change.
 
-| Step                                                                | Host              | Container                                    | Touches                                                    |
-| ------------------------------------------------------------------- | ----------------- | -------------------------------------------- | ---------------------------------------------------------- |
-| 1. Pull the cluster image                                           | every host        |                                              |                                                            |
-| 2. Download the proving key and build its const-trees, when missing | each worker host  | `zisk-proving-key-setup`                     | writes `zisk-proving-key-<zkvm_version>`                   |
-| 3. Compile each guest in turn and check its vk, on every `up`       | each worker host  | `zisk-program-setup`                         | writes `zisk-cache-<zkvm_version>`                         |
-| 4. Start the coordinator and wait for its ports                     | coordinator host  | `zisk-coordinator`                           | reads `zisk-cache-<zkvm_version>`, ports 7000, 50051, 7002 |
-| 5. Start the worker and wait for its registration                   | each worker host  | `zisk-worker`                                | reads both volumes, the GPUs of `workers[].gpu`            |
-| 6. Start the telemetry sidecars                                     | each sidecar host | `provoor-dcgm-<host>`, `provoor-node-<host>` | ports 9401, 9402                                           |
+| Step                                                                | Host              | Container                                                | Touches                                                            |
+| ------------------------------------------------------------------- | ----------------- | -------------------------------------------------------- | ------------------------------------------------------------------ |
+| 1. Pull the cluster image and read the host facts                   | every host        | `provoor-facts`                                          |                                                                    |
+| 2. Download the proving key and build its const-trees, when missing | each worker host  | `zisk-proving-key-setup-probe`, `zisk-proving-key-setup` | writes `provoor-zisk-proving-key-<zkvm_version>`                   |
+| 3. Compile each guest in turn and check its vk                      | each worker host  | `zisk-program-setup`                                     | writes `provoor-zisk-cache-<zkvm_version>`                         |
+| 4. Start the coordinator and wait for its ports                     | coordinator host  | `zisk-coordinator`                                       | reads `provoor-zisk-cache-<zkvm_version>`, ports 7000, 50051, 7002 |
+| 5. Start the worker and wait for its registration                   | each worker host  | `zisk-worker`                                            | reads both volumes, the GPUs of `workers[].gpu`                    |
+| 6. Start the telemetry sidecars                                     | each sidecar host | `provoor-dcgm-<host>`, `provoor-node-<host>`             | ports 9401, 9402                                                   |
 
-`down` removes the sidecars, the workers, and the coordinator. It keeps both volumes and the journald logs, so the next `up` skips the proving-key download.
+- `up` skips steps 2 and 3 on a host where `zisk-worker` runs, because the setup needs the GPUs that the worker holds.
+- The proving key setup writes the marker file `.provoor-complete` last. A volume without the marker is emptied and set up again.
+
+`down` removes the workers, the coordinator, and the sidecars. It keeps both volumes and the journald logs, so the next `up` skips the proving-key download. `down --volumes` also removes both volumes.
 
 ## Image
 
@@ -41,20 +44,21 @@
 
 ## Containers
 
-| Container                | Role                                                                           | Restart policy              |
-| ------------------------ | ------------------------------------------------------------------------------ | --------------------------- |
-| `zisk-coordinator`       | `zisk-coordinator` under `zisk-supervisor`                                     | on-failure                  |
-| `zisk-worker`            | `zisk-worker-gpu` under `mpirun` over the selected GPUs, with a health check   | on-failure                  |
-| `zisk-proving-key-setup` | one-off, downloads the proving key and builds its const-trees                  | none, removed after the run |
-| `zisk-program-setup`     | one-off per guest per host, `cargo-zisk-dev-gpu program-setup`                 | none, removed after the run |
-| `zisk-worker-probe`      | one-off, counts NUMA nodes when `mpi_np` is over 1 and `mpi_numa_ppr` is unset | none, removed after the run |
+| Container                      | Role                                                                                 | Restart policy              |
+| ------------------------------ | ------------------------------------------------------------------------------------ | --------------------------- |
+| `zisk-coordinator`             | `zisk-coordinator` under `zisk-supervisor`                                           | on-failure                  |
+| `zisk-worker`                  | `zisk-worker-gpu` under `mpirun` over the selected GPUs, with a health check         | on-failure                  |
+| `zisk-proving-key-setup`       | one-off, downloads the proving key and builds its const-trees                        | none, removed after the run |
+| `zisk-program-setup`           | one-off per guest per host, `cargo-zisk-dev-gpu program-setup`                       | none, removed after the run |
+| `zisk-proving-key-setup-probe` | one-off, checks the marker file in the proving key volume                            | none, removed after the run |
+| `provoor-facts`                | one-off on every host, reads the CPU, NUMA node, and GPU counts and the ports in use | none, removed after the run |
 
 ## Volumes
 
-| Volume or bind                    | Mount point              | Holds                                                                                                                                                                                                                                 |
-| --------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zisk-proving-key-<zkvm_version>` | `/root/.zisk/provingKey` | the proving key from `https://storage.googleapis.com/zisk-setup/zisk-provingkey-<zkvm_version>.tar.gz`, or `zisk-provingkey-<zkvm_version>-blake3.tar.gz` for 1.3.x, and const-trees, mounted writable in the worker and setup jobs   |
-| `zisk-cache-<zkvm_version>`       | `/root/.zisk/cache`      | registered ELFs, ROM setup, and assembly emulators, addressed by ELF hash, mounted in the coordinator, the worker, and the program setup                                                                                              |
+| Volume                                    | Mount point              | Holds                                                                                                                                                                                                                                                                    |
+| ----------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `provoor-zisk-proving-key-<zkvm_version>` | `/root/.zisk/provingKey` | the proving key from `https://storage.googleapis.com/zisk-setup/zisk-provingkey-<zkvm_version>.tar.gz`, or `zisk-provingkey-<zkvm_version>-blake3.tar.gz` for 1.3.x, const-trees, and the marker file `.provoor-complete`, mounted writable in the worker and setup jobs |
+| `provoor-zisk-cache-<zkvm_version>`       | `/root/.zisk/cache`      | registered ELFs, ROM setup, and assembly emulators, addressed by ELF hash, mounted in the coordinator, the worker, and the program setup                                                                                                                                 |
 
 ## Configuration
 

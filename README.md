@@ -54,11 +54,37 @@ scripts/provoor.sh down --config examples/<zkvm>-4x4.example.yaml
 
 `<zkvm>-4x4` deploys four hosts with four GPUs each, and `<zkvm>-1x1-local` deploys one GPU on the local Docker daemon.
 
-- `up` is idempotent and leaves running containers alone. The first `up` is slow, because each zkVM prepares its proving keys and guest artifacts.
+- `up` on a running cluster with the same configuration keeps the containers and skips the setup. The first `up` is slow, because each zkVM prepares its proving keys and guest artifacts.
+- `up` runs the key setup one time for each host and `zkvm_version`. It skips the setup on a host where a worker runs, because the worker holds the GPUs.
+- If a configuration change alters a container, `up` stops with an error. Run `down` first to apply the change.
+- A failed or interrupted `up` removes the containers that it created and keeps the volumes.
+- `up` refuses two SSH destinations that reach one Docker daemon.
 - `up` and `serve` stop when the key derived from the ELF differs from the configured `.vk`.
-- `down` keeps the cache volumes and the journald logs, so the next `up` is fast.
+- `down` removes each container of the cluster. It keeps the cache volumes and the journald logs, so the next `up` is fast.
+- `down --volumes` also removes the cache volumes.
+- provoor puts the label `provoor` on each container and each volume that it creates. It changes or removes only a resource with this label.
+- A resource without the label that has the name of a provoor resource stops the command with an error.
 
 [docs/zkvm/zisk.md](docs/zkvm/zisk.md#up-and-down) and [docs/zkvm/openvm.md](docs/zkvm/openvm.md#up-and-down) list each step of `up` and `down`.
+
+### Volumes without the `provoor-` prefix
+
+Older provoor versions create volumes without the `provoor-` prefix and OpenVM directories in `/var/tmp`. This version does not use or remove them.
+
+1. Before the first `up` of this version, run `down`. It removes the containers of an older version that have the `provoor` label.
+2. If `up` reports a container without the label, remove that container with the `down` of the version that created it.
+3. To free the disk space, remove the volumes of each deployed `zkvm_version` on each host.
+
+   ```sh
+   docker volume rm zisk-proving-key-<zkvm_version> zisk-cache-<zkvm_version>
+   docker volume rm openvm-artifacts-<zkvm_version> openvm-rvr-cache-<zkvm_version>
+   ```
+
+4. To free the disk space on the OpenVM coordinator host, remove the two directories.
+
+   ```sh
+   sudo rm -rf /var/tmp/openvm-final-proofs /var/tmp/openvm-metrics
+   ```
 
 ### Environment variables
 
@@ -119,6 +145,7 @@ Run it on the coordinator host, so the stateless input reaches the cluster over 
 - One proof runs at a time.
 - A test passes only when the verified public values match the expected output. A cluster error answers JSON-RPC error `-32000`.
 - After a failed proof the forwarder proves the warmup block again, so the next test starts on a recovered cluster.
+- The forwarder cancels the cluster job on a timeout, a client disconnect, and a shutdown.
 
 ## Estimate cost
 
@@ -137,7 +164,7 @@ Run it on the coordinator host, so the stateless input reaches the cluster over 
 | `--elf`               | the run's ELF    | guest ELF, a local path or a URL        |
 | `-c`, `--concurrency` | `min(16, cores)` | concurrent estimations                  |
 
-The `zkvm` and `zkvm_version` labels select the ere-server image through `ereServerTags` in `internal/estimate/estimate.go`.
+The `zkvm` and `zkvm_version` labels select the ere-server image through `ereVersions` in `internal/ereserver/client.go`.
 
 | `zkvm`   | `zkvm_version`   | Image                                          |
 | -------- | ---------------- | ---------------------------------------------- |
@@ -175,7 +202,7 @@ The `zkvm` and `zkvm_version` labels select the ere-server image through `ereSer
 | `--elf`               | the run's ELF    | guest ELF, a local path or a URL        |
 | `-c`, `--concurrency` | `min(16, cores)` | concurrent profiled tests               |
 
-The `zkvm` and `zkvm_version` labels select the ere-server image through `profileEreServerTags` in `internal/estimate/estimate.go`. ere v0.19.1 is the first release with profiles, so a zkVM version that only earlier releases support has no image.
+The `zkvm` and `zkvm_version` labels select the ere-server image through `ereVersions` in `internal/ereserver/client.go`. ere v0.19.1 is the first release with profiles, so a zkVM version that only earlier releases support has no image.
 
 | `zkvm`   | `zkvm_version`   | Image                                          |
 | -------- | ---------------- | ---------------------------------------------- |
