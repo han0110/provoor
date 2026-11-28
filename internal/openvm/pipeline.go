@@ -2,7 +2,6 @@ package openvm
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -10,10 +9,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/han0110/provoor/internal/cluster"
+	"github.com/han0110/provoor/internal/prove"
 )
 
-// Indices into pipelineKinds.
 const (
 	kindExecution = iota
 	kindFastForward
@@ -23,17 +21,15 @@ const (
 	kindWrap
 )
 
-var pipelineKinds = []cluster.TaskKind{
-	{Name: "execution", Label: "Metered Execution", Legend: "Metered Execution", Row: "Segment", Phase: cluster.PhaseExecution},
-	{Name: "fastfwd", Label: "Fast Forward", Legend: "Fast Forward", Row: "Segment", Phase: cluster.PhaseExecution},
-	{Name: "segment", Label: "Segment", Legend: "Segment", Row: "Segment", Phase: cluster.PhaseBase},
-	{Name: "leaf", Label: "Leaf Aggregation", Legend: "Leaf Aggregation", Row: "Leaf Aggregation", Phase: cluster.PhaseRecursion},
-	{Name: "internal", Label: "Internal Aggregation", Legend: "Internal Aggregation", Row: "Internal Aggregation", Phase: cluster.PhaseRecursion},
-	{Name: "wrap", Label: "Wrap", Legend: "Wrap", Row: "Internal Aggregation", Phase: cluster.PhaseWrap},
+var pipelineKinds = []prove.TaskKind{
+	{Name: "execution", Label: "Metered Execution", Legend: "Metered Execution", Row: "Segment", Phase: prove.PhaseExecution},
+	{Name: "fastfwd", Label: "Fast Forward", Legend: "Fast Forward", Row: "Segment", Phase: prove.PhaseExecution},
+	{Name: "segment", Label: "Segment", Legend: "Segment", Row: "Segment", Phase: prove.PhaseBase},
+	{Name: "leaf", Label: "Leaf Aggregation", Legend: "Leaf Aggregation", Row: "Leaf Aggregation", Phase: prove.PhaseRecursion},
+	{Name: "internal", Label: "Internal Aggregation", Legend: "Internal Aggregation", Row: "Internal Aggregation", Phase: prove.PhaseRecursion},
+	{Name: "wrap", Label: "Wrap", Legend: "Wrap", Row: "Internal Aggregation", Phase: prove.PhaseWrap},
 }
 
-// pipelineBreakdown pairs each breakdown label with the sub metric carrying
-// it, in label order.
 var pipelineBreakdown = []struct{ label, subMetric string }{
 	{"Execute Preflight", "execute_preflight_time_ms"},
 	{"Postflight", "postflight_time_ms"},
@@ -45,18 +41,14 @@ var pipelineBreakdown = []struct{ label, subMetric string }{
 	{"Openings", "prover.openings_time_ms"},
 }
 
-// breakdownLabels are the labels of pipelineBreakdown, in the same order, then
-// the network transport label.
 var breakdownLabels = func() []string {
 	labels := make([]string, len(pipelineBreakdown))
 	for index, entry := range pipelineBreakdown {
 		labels[index] = entry.label
 	}
-	return append(labels, cluster.NetworkTransportLabel)
+	return append(labels, prove.NetworkTransportLabel)
 }()
 
-// pipelineView is the coordinator's view of one proof's task results, without
-// the proof bytes.
 type pipelineView struct {
 	ProofStartTime time.Time    `json:"proof_start_time"`
 	AppProofs      []taskTiming `json:"app_proofs"`
@@ -64,11 +56,8 @@ type pipelineView struct {
 	InternalProofs []taskTiming `json:"internal_proofs"`
 }
 
-// taskTiming is one task result, stamped by the manager with the worker that
-// produced it, the clock at dispatch, and the clock at receipt. The worker
-// stamps its receipt and its reply. Only the first app segment of a worker
-// carries a dispatch stamp, and a later segment stamps the start of its proving
-// as its receipt.
+// Only the first app segment of a worker carries a dispatch stamp.
+// A later segment stamps the start of its proving as its receipt.
 type taskTiming struct {
 	WorkerID          int                `json:"worker_id"`
 	DispatchedAtMs    int64              `json:"dispatched_at_ms"`
@@ -92,8 +81,7 @@ type workerList struct {
 	Workers []workerRegistration `json:"workers"`
 }
 
-// workerRegistration is one entry of the worker list, a pair of the worker id
-// and the registration it holds.
+// A worker list entry is a pair of the worker id and its registration.
 type workerRegistration struct {
 	WorkerID  int
 	WorkerURL string
@@ -114,37 +102,12 @@ func (w *workerRegistration) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(pair[0], &w.WorkerID)
 }
 
-// proofPipeline reads the settled proof's task view and the worker list, and
-// maps them onto the timeline shape every zkVM shares. The manager evicts
-// settled proofs after a few minutes, which this read directly after settling
-// stays well inside.
-func (c *Client) proofPipeline(ctx context.Context, proofUUID string) (*cluster.Pipeline, error) {
-	var view pipelineView
-	if err := c.fetchJSON(ctx, "/proof_pipeline/"+proofUUID, &view); err != nil {
-		return nil, fmt.Errorf("reading proof %s pipeline: %w", proofUUID, err)
-	}
-	var workers workerList
-	if err := c.fetchJSON(ctx, "/workers", &workers); err != nil {
-		return nil, fmt.Errorf("reading the worker list: %w", err)
-	}
-	return mapPipeline(&view, workers.Workers)
-}
-
-// mapPipeline places every task result on the proof clock. Every reply ends its
-// last bar at the manager receipt and adds the network transport to the
-// sections of one bar. A leaf starts at the dispatch. An internal task starts
-// at the dispatch and ends where its wrap starts. A later app segment fast
-// forwards from its receipt stamp and proves until the manager receipt. The
-// first app segment has no stamp at its proving start, so its segment lasts
-// the stark proving time plus the network transport. The fast forward ends
-// where the segment starts, and the metering ends the queue wait before the
-// fast forward. A task reaching before the proof start is cut off at zero, and
-// a task of no length is left out.
-func mapPipeline(view *pipelineView, registrations []workerRegistration) (*cluster.Pipeline, error) {
-	builder := cluster.NewPipelineBuilder(mapRegistrations(registrations))
+// The first app segment has no start stamp, so it lasts the stark proving time plus the transport.
+func mapPipeline(view *pipelineView, registrations []workerRegistration) (*prove.Pipeline, error) {
+	builder := prove.NewPipelineBuilder(mapRegistrations(registrations))
 	proofStartMs := view.ProofStartTime.UnixMilli()
 	place := func(kind int, timing taskTiming, id string, endMs, durationMs int64, breakdown [][2]int64) int64 {
-		return builder.Place(kind, timing.WorkerID, id, endMs, durationMs, breakdown)
+		return builder.Place(kind, timing.WorkerID, id, endMs, durationMs, breakdown, nil)
 	}
 
 	for _, timing := range view.AppProofs {
@@ -174,15 +137,12 @@ func mapPipeline(view *pipelineView, registrations []workerRegistration) (*clust
 	return builder.Pipeline(pipelineKinds, breakdownLabels)
 }
 
-// networkTransportMs is the network transport of one task result. A task of
-// no dispatch stamp has only the reply leg.
+// A task without a dispatch stamp has only the reply leg.
 func networkTransportMs(timing taskTiming) int64 {
 	dispatchedAtMs := cmp.Or(timing.DispatchedAtMs, timing.WorkerStartMs)
-	return cluster.NetworkTransportMs(dispatchedAtMs, timing.WorkerStartMs, timing.WorkerEndMs, timing.CompletedAtMs)
+	return prove.NetworkTransportMs(dispatchedAtMs, timing.WorkerStartMs, timing.WorkerEndMs, timing.CompletedAtMs)
 }
 
-// withTransport adds the network transport to the sections of one bar. A
-// transport of zero is left out.
 func withTransport(breakdown [][2]int64, transportMs int64) [][2]int64 {
 	if transportMs == 0 {
 		return breakdown
@@ -190,15 +150,13 @@ func withTransport(breakdown [][2]int64, transportMs int64) [][2]int64 {
 	return append(breakdown, [2]int64{int64(len(pipelineBreakdown)), transportMs})
 }
 
-// mapRegistrations orders the registered workers by worker id and reads the
-// node of each worker off the URL the coordinator dials back.
-func mapRegistrations(registrations []workerRegistration) []cluster.Registration[int] {
+func mapRegistrations(registrations []workerRegistration) []prove.Registration[int] {
 	byWorkerID := slices.SortedFunc(slices.Values(registrations), func(a, b workerRegistration) int {
 		return cmp.Compare(a.WorkerID, b.WorkerID)
 	})
-	mapped := make([]cluster.Registration[int], len(byWorkerID))
+	mapped := make([]prove.Registration[int], len(byWorkerID))
 	for index, registration := range byWorkerID {
-		mapped[index] = cluster.Registration[int]{
+		mapped[index] = prove.Registration[int]{
 			Key:  registration.WorkerID,
 			Name: fmt.Sprintf("worker_%d", registration.WorkerID),
 			Host: workerHost(registration.WorkerURL),
@@ -207,7 +165,6 @@ func mapRegistrations(registrations []workerRegistration) []cluster.Registration
 	return mapped
 }
 
-// workerHost is the host of a worker URL, the whole URL when it does not parse.
 func workerHost(workerURL string) string {
 	parsed, err := url.Parse(workerURL)
 	if err != nil {
@@ -220,8 +177,6 @@ func segmentRange(timing taskTiming) string {
 	return fmt.Sprintf("%d-%d", timing.SegmentStart, timing.SegmentEnd)
 }
 
-// mapBreakdown indexes the sub metrics the frontend labels, in label order
-// and rounded to whole milliseconds. A sub metric the task lacks is left out.
 func mapBreakdown(subMetrics map[string]float64) [][2]int64 {
 	var breakdown [][2]int64
 	for index, entry := range pipelineBreakdown {

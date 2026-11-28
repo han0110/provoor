@@ -1,0 +1,42 @@
+{
+  "airgroups": [
+    "label 0 Unattributed",
+    "label 1 Network Transport",
+    "node1 worker_0-gpu_0 | Execute  | Execute | 0+45 null",
+    "node1 worker_0-gpu_0 | Fold airgroup 0 #4 | Aggregation Witness Generation | 50+50 null",
+    "node1 worker_0-gpu_0 | Fold airgroup 0 #4 | Recursive2 Proof | 100+200 null",
+    "node1 worker_0-gpu_0 | Fold airgroup 1 #4 | Recursive2 Proof | 300+200 null"
+  ],
+  "job": [
+    "label 0 Unattributed",
+    "label 1 Network Transport",
+    "label 2 COMPUTE_MINIMAL_TRACE",
+    "label 3 GEN_PROOF",
+    "label 4 STARK_COMMIT_STAGE_1",
+    "label 5 NTT",
+    "label 6 DRAIN_QUEUE",
+    "label 7 GEN_PROOFS",
+    "label 8 CIRCOM_WITNESS",
+    "label 9 STARK_GPU_PROOF",
+    "node2 worker_10-gpu_0 | Execute  | Execute | 0+100 [[2,30000,60000,0],[0,20000,10000,0],[0,90000,10000,0],[1,0,20000,0]]",
+    "node1 worker_2-gpu_0 | Execute  | Execute | 1000+190 null",
+    "node1 worker_2-gpu_0 | Contribution Main #137 | Witness Generation | 1120+780 null",
+    "node1 worker_2-gpu_0 | Pre Calculate Witness Generation  | Pre Calculate Witness Generation | 1200+60 null",
+    "node1 worker_2-gpu_0 | Contribution Main #137 | Contribution | 1905+195 null",
+    "node1 worker_2-gpu_0 | Calculate Internal Contributions  | Calculate Internal Contributions | 2150+30 null",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Witness Recompute | 3000+3200 null",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Basic Proof | 6300+10 [[3,6300500,7500,0],[4,6301000,3000,1],[5,6301200,150,2],[6,6300000,200,0],[0,6300200,300,0],[0,6308000,2000,0]]",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Recursion Witness Generation | 6310+690 null",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Compressor Proof | 7000+400 null",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Compressor Witness Generation | 7400+100 [[0,7400000,100000,0]]",
+    "node1 worker_2-gpu_0 | Proof Main #137 | Recursive1 Proof | 7500+300 null",
+    "node1 worker_2-gpu_0 | Fold round 1 #4 | Aggregation Witness Generation | 7800+100 null",
+    "node1 worker_2-gpu_0 | Fold round 1 #4 | Recursive2 Proof | 7900+300 null",
+    "node1 worker_2-gpu_0 | Fold round 2 #0 | Aggregation Witness Generation | 8300+100 null",
+    "node2 worker_10-gpu_0 | Fold #0 | Aggregation Witness Generation | 8300+50 null",
+    "node2 worker_10-gpu_0 | Fold #0 | Recursive2 Proof | 8350+350 null",
+    "node1 worker_2-gpu_0 | Fold round 2 #0 | Recursive2 Proof | 8400+200 null",
+    "node1 worker_2-gpu_0 | Vadcop Final Proof  | Vadcop Final Proof | 9000+20 [[9,9006000,7000,0],[0,9003000,3000,0],[0,9013000,2000,0],[1,9000000,3000,0],[1,9015000,5000,0]]",
+    "node1 worker_2-gpu_0 | Vadcop Final Compressed Proof  | Vadcop Final Compressed Proof | 9100+100 [[9,9100000,100000,0]]"
+  ]
+}

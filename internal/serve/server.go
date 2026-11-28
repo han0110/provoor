@@ -1,73 +1,57 @@
-// Package serve forwards benchmark requests to a proving cluster as a
-// JSON-RPC server shaped like an execution client. One request proves one
-// stateless payload and the response mirrors an Engine API payload status.
+// Package serve forwards benchmark requests to a proving cluster as a JSON-RPC server
+// shaped like an execution client.
 package serve
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/han0110/provoor/internal/cluster"
+	"github.com/han0110/provoor/internal/prove"
 )
 
-// warmupInput is the stateless input of the 60M gas PUSH28 block that
-// tests/benchmark of execution-specs fills at tests-zkevm@v21.0.1. It splits
-// into about 230 segments, so every worker of a cluster up to that size
-// receives a shard. Each one pays its one-time costs before the first measured
-// proof.
+// warmupInput is the 60M gas PUSH28 block of execution-specs at tests-zkevm@v21.0.1.
+// Its about 230 segments give a shard to each worker of a cluster up to that size.
 //
 //go:embed warmup-input.bin
 var warmupInput []byte
 
-// warmupOutput is the stateless output the warmup block commits to. A guest
-// that commits to anything else did not run the block and warmed nothing.
+// A guest that commits to another output did not run the warmup block.
 var warmupOutput = mustHex("c26fa548f160616d5ad455673ec0775fba5c1453196f8c8825af28391fa53bcb0101000000000000000115")
 
-// Prover proves one stateless payload per call.
 type Prover interface {
-	// WaitReady blocks until every worker is back, or returns at once on a
-	// cluster whose coordinator reports nothing a client can trust. It runs
-	// outside the measured interval.
-	WaitReady(ctx context.Context) error
-	// Prove proves the payload in input, bounded by the context deadline, and
-	// reports every job phase it observes through onPhase.
-	Prove(ctx context.Context, input []byte, onPhase func(phase string)) (*cluster.ProveOutcome, error)
+	Prove(ctx context.Context, input []byte, budget time.Duration, phase func(string)) (*prove.Outcome, error)
 }
 
-// Server answers the JSON-RPC methods a benchmark run needs. A mutex
-// serialises proofs, so two callers cannot put two jobs on one cluster.
+// The mutex serialises proofs, so two callers cannot put two jobs on one cluster.
 type Server struct {
-	Prover Prover
-	// ClientVersion answers web3_clientVersion, the guest ELF name.
+	Prover        Prover
 	ClientVersion string
-	// ProveTimeout bounds one proof, cluster.DefaultProveTimeout when unset.
-	ProveTimeout time.Duration
-	// FailRunOnClusterError exits the process on a cluster error instead of
-	// failing the test.
-	FailRunOnClusterError bool
-	// Output receives the phase and metric lines.
-	Output io.Writer
-	// Exit terminates the process, os.Exit in production.
-	Exit func(code int)
+	Budget        time.Duration
+	FailRun       bool
+	Out           io.Writer
+	Exit          func(code int)
 
-	mu sync.Mutex
+	mu    sync.Mutex
+	outMu sync.Mutex
 }
 
 type request struct {
-	JSONRPC string            `json:"jsonrpc"`
-	Method  string            `json:"method"`
-	Params  []json.RawMessage `json:"params"`
-	ID      json.RawMessage   `json:"id"`
+	Method string          `json:"method"`
+	Params []provePayload  `json:"params"`
+	ID     json.RawMessage `json:"id"`
 }
 
 type response struct {
@@ -82,37 +66,61 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// provePayload is params[0] of engine_proveStatelessValidator.
 type provePayload struct {
-	BlockHash               string `json:"blockHash"`
-	BlockNumber             string `json:"blockNumber"`
-	GasUsed                 string `json:"gasUsed"`
-	StatelessInput          string `json:"statelessInput"`
-	ExpectedStatelessOutput string `json:"expectedStatelessOutput"`
+	BlockHash               string   `json:"blockHash"`
+	BlockNumber             string   `json:"blockNumber"`
+	GasUsed                 string   `json:"gasUsed"`
+	StatelessInput          hexBytes `json:"statelessInput"`
+	ExpectedStatelessOutput hexBytes `json:"expectedStatelessOutput"`
 }
 
-// payloadStatus mirrors an Engine API payload status. The committed output
-// is echoed only on a mismatch, where it is worth diffing against the
-// fixture.
+// The JSON decoder stops at an UnmarshalJSON error and leaves the id unread.
+type hexBytes struct {
+	bytes   []byte
+	invalid bool
+}
+
+func (h *hexBytes) UnmarshalJSON(data []byte) error {
+	digits, prefixed := bytes.CutPrefix(data, []byte(`"0x`))
+	digits, quoted := bytes.CutSuffix(digits, []byte(`"`))
+	if !prefixed || !quoted {
+		h.invalid = true
+		return nil
+	}
+	h.bytes = make([]byte, hex.DecodedLen(len(digits)))
+	_, err := hex.Decode(h.bytes, digits)
+	h.invalid = err != nil
+	return nil
+}
+
+func (h hexBytes) check(name string) error {
+	if h.invalid {
+		return fmt.Errorf("%s is not a 0x-prefixed hex string", name)
+	}
+	if h.bytes == nil {
+		return fmt.Errorf("%s is required", name)
+	}
+	return nil
+}
+
+// The committed output is echoed only on a mismatch.
 type payloadStatus struct {
 	Status          string `json:"status"`
 	ValidationError string `json:"validationError,omitempty"`
 	StatelessOutput string `json:"statelessOutput,omitempty"`
 }
 
-// metricLine is the per-test JSON line the benchmark collector reads. The
-// block hash nests under block.hash, and block, timing, and throughput reuse
-// the block-log field names the UI dashboards read.
+// block, timing, and throughput reuse the block-log field names that the UI dashboards read.
 type metricLine struct {
-	Block                        metricBlock       `json:"block"`
-	Timing                       metricTiming      `json:"timing"`
-	Throughput                   metricThroughput  `json:"throughput"`
-	StatelessInputSize           int               `json:"statelessInputSize"`
-	ProvingTimeMs                int64             `json:"provingTimeMs"`
-	ClusterReportedProvingTimeMs int64             `json:"clusterReportedProvingTimeMs"`
-	ProofSize                    int               `json:"proofSize"`
-	OutputMatched                bool              `json:"outputMatched"`
-	Pipeline                     *cluster.Pipeline `json:"pipeline,omitempty"`
+	Block                        metricBlock      `json:"block"`
+	Timing                       metricTiming     `json:"timing"`
+	Throughput                   metricThroughput `json:"throughput"`
+	StatelessInputSize           int              `json:"statelessInputSize"`
+	ProvingTimeMs                int64            `json:"provingTimeMs"`
+	ClusterReportedProvingTimeMs int64            `json:"clusterReportedProvingTimeMs"`
+	ProofSize                    int              `json:"proofSize"`
+	OutputMatched                bool             `json:"outputMatched"`
+	Pipeline                     *prove.Pipeline  `json:"pipeline,omitempty"`
 }
 
 type metricBlock struct {
@@ -129,14 +137,40 @@ type metricThroughput struct {
 	MGasPerSec float64 `json:"mgas_per_sec"`
 }
 
-// Warmup proves the warmup block once, so a cold cluster's one-time costs
-// land before the first measured proof, and checks the committed output. A
-// guest built for another input format commits to an error at once and
-// warms nothing.
-func (s *Server) Warmup(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, s.proveTimeout())
+// The port opens only after the warmup, so a readiness poll cannot race the first proof.
+func (s *Server) Run(ctx context.Context, listen string) error {
+	started := time.Now()
+	if err := s.warmup(ctx); err != nil {
+		return err
+	}
+	s.Logf("prover warmed in %s", time.Since(started).Round(time.Second))
+
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	s.Logf("listening on %s", listener.Addr())
+	server := &http.Server{
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+	// Shutdown returns once the proof in flight has cancelled its job.
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	outcome, err := s.Prover.Prove(ctx, warmupInput, func(string) {})
+	_ = server.Shutdown(shutdownCtx)
+	return nil
+}
+
+func (s *Server) warmup(ctx context.Context) error {
+	outcome, err := s.Prover.Prove(ctx, warmupInput, s.Budget, func(string) {})
 	if err != nil {
 		return fmt.Errorf("warming up the prover: %w", err)
 	}
@@ -146,156 +180,122 @@ func (s *Server) Warmup(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) proveTimeout() time.Duration {
-	if s.ProveTimeout <= 0 {
-		return cluster.DefaultProveTimeout
-	}
-	return s.ProveTimeout
-}
-
-// Handler returns the HTTP handler answering JSON-RPC requests.
-func (s *Server) Handler() http.Handler {
+func (s *Server) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
 		var req request
-		if err := json.Unmarshal(body, &req); err != nil {
-			writeResponse(w, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
-			return
+		// The buffer has the claimed size, up to 64 MiB, plus the spare that the read of EOF needs.
+		body := bytes.NewBuffer(make([]byte, 0, min(max(r.ContentLength, 0), 64<<20)+bytes.MinRead))
+		// A full read also lets net/http see a client that goes away and end the request context.
+		_, err := body.ReadFrom(http.MaxBytesReader(w, r.Body, 257<<20))
+		if err == nil {
+			err = json.Unmarshal(body.Bytes(), &req)
 		}
 		resp := response{JSONRPC: "2.0", ID: req.ID}
-		switch req.Method {
-		case "web3_clientVersion":
+		switch {
+		case err != nil && !errors.As(err, new(*json.UnmarshalTypeError)):
+			resp.Error = &rpcError{Code: -32700, Message: err.Error()}
+		case req.Method == "":
+			resp.Error = &rpcError{Code: -32600, Message: "the request has no method"}
+		case req.Method == "web3_clientVersion":
 			resp.Result = s.ClientVersion
-		case "engine_proveStatelessValidator":
-			resp.Result, resp.Error = s.prove(r.Context(), req.Params)
-		default:
+		case req.Method != "engine_proveStatelessValidator":
 			resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("the method %s does not exist", req.Method)}
+		case err != nil:
+			resp.Error = &rpcError{Code: -32602, Message: "params[0] is not a valid payload object"}
+		default:
+			resp.Result, resp.Error = s.prove(r.Context(), req.Params)
 		}
-		writeResponse(w, resp)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 }
 
-func writeResponse(w http.ResponseWriter, resp response) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func (s *Server) prove(requestCtx context.Context, params []json.RawMessage) (any, *rpcError) {
+func (s *Server) prove(ctx context.Context, params []provePayload) (any, *rpcError) {
 	if len(params) == 0 {
 		return nil, &rpcError{Code: -32602, Message: "params[0] is required"}
 	}
-	var payload provePayload
-	if err := json.Unmarshal(params[0], &payload); err != nil {
-		return nil, &rpcError{Code: -32602, Message: "params[0]: " + err.Error()}
+	payload := params[0]
+	if err := cmp.Or(payload.StatelessInput.check("statelessInput"), payload.ExpectedStatelessOutput.check("expectedStatelessOutput")); err != nil {
+		return nil, &rpcError{Code: -32602, Message: err.Error()}
 	}
-	input, err := decodeHex(payload.StatelessInput)
-	if err != nil {
-		return nil, &rpcError{Code: -32602, Message: "statelessInput: " + err.Error()}
-	}
-	expected, err := decodeHex(payload.ExpectedStatelessOutput)
-	if err != nil {
-		return nil, &rpcError{Code: -32602, Message: "expectedStatelessOutput: " + err.Error()}
-	}
+	hash, input := payload.BlockHash, payload.StatelessInput.bytes
 
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		s.Logf("proving %s waits for the proof in flight", hash)
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
-
-	// The readiness wait runs on the request context, outside the proof's
-	// budget and its measurement. A cluster draining an earlier proof reports
-	// itself ready and refuses the job anyway, which the outcome's submit wait
-	// accounts for.
-	readyStarted := time.Now()
-	if err := s.Prover.WaitReady(requestCtx); err != nil {
-		s.printf("cluster still not ready, proving %s anyway: %v", payload.BlockHash, err)
-	} else if waited := time.Since(readyStarted); waited > time.Second {
-		s.printf("waited %s for the cluster before proving %s", waited.Round(time.Second), payload.BlockHash)
+	if err := ctx.Err(); err != nil {
+		s.Logf("dropping %s after %v", hash, err)
+		return nil, &rpcError{Code: -32000, Message: err.Error()}
 	}
 
-	ctx, cancel := context.WithTimeout(requestCtx, s.proveTimeout())
-	defer cancel()
-	s.printf("proving %s (%d input bytes)", payload.BlockHash, len(input))
-	started := time.Now()
+	s.Logf("proving %s (%d input bytes)", hash, len(input))
 	lastPhase := ""
-	outcome, err := s.Prover.Prove(ctx, input, func(phase string) {
+	outcome, err := s.Prover.Prove(ctx, input, s.Budget, func(phase string) {
 		if phase != lastPhase {
 			lastPhase = phase
-			s.printf("proving %s phase %s", payload.BlockHash, phase)
+			s.Logf("proving %s phase %s", hash, phase)
 		}
 	})
 	if err != nil {
-		s.printf("proving %s failed: %v", payload.BlockHash, err)
-		// A client that went away says nothing about the cluster's health.
-		if requestCtx.Err() == nil {
-			if s.FailRunOnClusterError {
+		s.Logf("proving %s failed: %v", hash, err)
+		// A client that went away or a shutdown says nothing about the cluster's health.
+		if ctx.Err() == nil {
+			if s.FailRun {
 				s.Exit(1)
 			}
-			// A proof submission is gated on capacity. Proving the warmup block
-			// again holds the recovery of a crashed worker inside the failed
-			// call, so the next proof starts on a whole cluster.
-			ctx, cancel := context.WithTimeout(requestCtx, s.proveTimeout())
-			warmupStarted := time.Now()
-			_, warmupErr := s.Prover.Prove(ctx, warmupInput, func(string) {})
-			cancel()
-			if warmupErr != nil {
-				s.printf("warming the cluster again after %s failed: %v", payload.BlockHash, warmupErr)
+			started := time.Now()
+			if _, err := s.Prover.Prove(ctx, warmupInput, s.Budget, func(string) {}); err != nil {
+				s.Logf("warming the cluster again after %s failed: %v", hash, err)
 			} else {
-				s.printf("warmed the cluster again in %s after the failure of %s", time.Since(warmupStarted).Round(time.Second), payload.BlockHash)
+				s.Logf("warmed the cluster again in %s after the failure of %s", time.Since(started).Round(time.Second), hash)
 			}
 		}
 		return nil, &rpcError{Code: -32000, Message: err.Error()}
 	}
-	provingTime := time.Since(started) - outcome.SubmitWait
-	if outcome.SubmitWait > time.Second {
-		s.printf("waited %s for the cluster to admit %s", outcome.SubmitWait.Round(time.Second), payload.BlockHash)
-	}
+	s.Logf("proved %s in %s, ready wait %s, submit wait %s", hash, outcome.ProvingTime.Round(time.Millisecond),
+		outcome.ReadyWait.Round(time.Millisecond), outcome.SubmitWait.Round(time.Millisecond))
 
-	matched := outputMatched(outcome.PublicValues, expected)
+	matched := outputMatched(outcome.PublicValues, payload.ExpectedStatelessOutput.bytes)
+	s.printMetric(payload, outcome, matched)
+	if matched {
+		return payloadStatus{Status: "VALID"}, nil
+	}
+	return payloadStatus{
+		Status:          "INVALID",
+		ValidationError: "stateless output mismatch",
+		StatelessOutput: "0x" + hex.EncodeToString(outcome.PublicValues),
+	}, nil
+}
+
+func (s *Server) printMetric(payload provePayload, outcome *prove.Outcome, matched bool) {
 	gasUsed := parseQuantity(payload.GasUsed)
 	var mgasPerSec float64
-	if provingTime > 0 {
-		mgasPerSec = float64(gasUsed) / 1e6 / provingTime.Seconds()
+	if outcome.ProvingTime > 0 {
+		mgasPerSec = float64(gasUsed) / 1e6 / outcome.ProvingTime.Seconds()
 	}
-	s.emitMetric(metricLine{
+	encoded, _ := json.Marshal(metricLine{
 		Block:                        metricBlock{Number: parseQuantity(payload.BlockNumber), Hash: payload.BlockHash, GasUsed: gasUsed},
-		Timing:                       metricTiming{TotalMs: provingTime.Milliseconds()},
+		Timing:                       metricTiming{TotalMs: outcome.ProvingTime.Milliseconds()},
 		Throughput:                   metricThroughput{MGasPerSec: mgasPerSec},
-		StatelessInputSize:           len(input),
-		ProvingTimeMs:                provingTime.Milliseconds(),
-		ClusterReportedProvingTimeMs: outcome.ClusterProvingTime.Milliseconds(),
+		StatelessInputSize:           len(payload.StatelessInput.bytes),
+		ProvingTimeMs:                outcome.ProvingTime.Milliseconds(),
+		ClusterReportedProvingTimeMs: outcome.Telemetry.ClusterTime.Milliseconds(),
 		ProofSize:                    outcome.ProofBytes,
 		OutputMatched:                matched,
-		Pipeline:                     outcome.Pipeline,
+		Pipeline:                     outcome.Telemetry.Pipeline,
 	})
-
-	status := payloadStatus{Status: "VALID"}
-	if !matched {
-		status.Status = "INVALID"
-		status.ValidationError = "stateless output mismatch"
-		status.StatelessOutput = "0x" + hex.EncodeToString(outcome.PublicValues)
-	}
-	return status, nil
+	s.Logf("%s", encoded)
 }
 
-// outputMatched reports whether the fixed-size commitment carries the
-// expected output as its prefix with an all-zero tail.
+// The fixed-size commitment holds the expected output and an all-zero tail.
 func outputMatched(publicValues, expected []byte) bool {
-	if len(expected) > len(publicValues) || !bytes.Equal(publicValues[:len(expected)], expected) {
-		return false
-	}
-	for _, trailing := range publicValues[len(expected):] {
-		if trailing != 0 {
-			return false
-		}
-	}
-	return true
+	tail, ok := bytes.CutPrefix(publicValues, expected)
+	return ok && len(bytes.TrimLeft(tail, "\x00")) == 0
 }
 
-// parseQuantity reads a hex or decimal quantity, zero when absent or
-// malformed, since the metric fields it feeds are best effort.
+// The metric fields are best effort, so a malformed quantity reads as zero.
 func parseQuantity(value string) uint64 {
 	if after, ok := strings.CutPrefix(value, "0x"); ok {
 		parsed, _ := strconv.ParseUint(after, 16, 64)
@@ -303,14 +303,6 @@ func parseQuantity(value string) uint64 {
 	}
 	parsed, _ := strconv.ParseUint(value, 10, 64)
 	return parsed
-}
-
-func decodeHex(value string) ([]byte, error) {
-	trimmed, ok := strings.CutPrefix(value, "0x")
-	if !ok {
-		return nil, fmt.Errorf("missing 0x prefix")
-	}
-	return hex.DecodeString(trimmed)
 }
 
 func mustHex(text string) []byte {
@@ -321,11 +313,9 @@ func mustHex(text string) []byte {
 	return decoded
 }
 
-func (s *Server) printf(format string, args ...any) {
-	fmt.Fprintf(s.Output, format+"\n", args...)
-}
-
-func (s *Server) emitMetric(metric metricLine) {
-	encoded, _ := json.Marshal(metric)
-	s.printf("%s", encoded)
+// A metric line can exceed an atomic pipe write, and waiting requests log outside the proof mutex.
+func (s *Server) Logf(format string, args ...any) {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	fmt.Fprintf(s.Out, format+"\n", args...)
 }

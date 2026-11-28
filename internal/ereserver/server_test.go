@@ -1,0 +1,117 @@
+package ereserver
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/docker/go-connections/nat"
+
+	"github.com/han0110/provoor/internal/deploy"
+	"github.com/han0110/provoor/internal/docker"
+	"github.com/han0110/provoor/internal/docker/dockertest"
+)
+
+const testImage = "ghcr.io/eth-act/ere/ere-server-zisk:0.20.2"
+
+func TestTag(t *testing.T) {
+	// An empty tag is an error.
+	for _, tc := range []struct{ zkvm, version, estimate, profile string }{
+		{"openvm", "v2.1.0-preview", "0.19.4", "0.19.4"},
+		{"zisk", "v1.2.0-alpha", "0.18.0", ""},
+		{"zisk", "v1.3.0-alpha", "77e2aae", ""},
+		{"zisk", "v1.4.0-alpha", "0.20.2", "0.20.2"},
+		{"zisk", "v1.5.0-alpha", "", ""},
+		{"zisk", "1.4.0-alpha", "", ""},
+		{"sp1", "v5.2.1", "", ""},
+	} {
+		for profile, want := range map[bool]string{false: tc.estimate, true: tc.profile} {
+			got, err := Tag(tc.zkvm, tc.version, profile)
+			if got != want || (err != nil) != (want == "") {
+				t.Errorf("Tag(%s, %s, %t) = %q, %v, want %q", tc.zkvm, tc.version, profile, got, err, want)
+			}
+		}
+	}
+}
+
+func TestStart(t *testing.T) {
+	daemon := dockertest.New()
+	daemon.OnRun(dockertest.ServeOnPort(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	var output bytes.Buffer
+	server, err := Start(t.Context(), docker.New("", daemon), testImage, []byte("guest program"), deploy.NewOutput(&output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, host, _, _ := daemon.Created(server.Name)
+	port := strings.TrimPrefix(server.Name, "provoor-estimate-")
+	binding := host.PortBindings[nat.Port(port+"/tcp")]
+	if config.Image != testImage || !slices.Equal(config.Cmd, []string{"--port", port, "cpu"}) ||
+		config.Labels[docker.Label] != string(docker.Estimate) || len(binding) != 1 || binding[0].HostIP != "127.0.0.1" {
+		t.Errorf("container %s = %+v, %+v, want the estimate role and a loopback port", server.Name, config, host)
+	}
+	if got := string(daemon.Stdin(server.Name)); got != "guest program" {
+		t.Errorf("stdin = %q, want the guest program", got)
+	}
+	if !strings.HasPrefix(server.ImageSHA256, "sha256:") {
+		t.Errorf("image digest = %q, want a sha256 digest", server.ImageSHA256)
+	}
+	// A failed remove still ends the log relay, so Close returns.
+	daemon.FailAt(daemon.Calls() + 1)
+	if err := server.Close(); err == nil {
+		t.Error("Close with a failing daemon = nil, want the error")
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := daemon.Snapshot(); len(got) != 0 || output.String() != "[ere-server] loading guest\n" {
+		t.Errorf("snapshot and output after Close = %v, %q, want empty and the log line", got, output.String())
+	}
+}
+
+func TestServerRemovedOnStartFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		exit    bool
+		cancel  bool
+		failAt  int
+		wantErr string
+	}{
+		{name: "container exits", exit: true, wantErr: "exited before it was ready, state exited, exit code 1\nunknown elf"},
+		// The calls are the pull, two image inspects, the inspect, the
+		// create, the attach, and the start.
+		{name: "start fails", failAt: 7, wantErr: "starting provoor-estimate-"},
+		{name: "context ends", cancel: true, wantErr: context.Canceled.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			daemon := dockertest.New()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			run := dockertest.ServeOnPort(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+			daemon.OnRun(func(name string, cmd []string) (int, string) {
+				if tc.exit {
+					return 1, "unknown elf"
+				}
+				if tc.cancel {
+					time.AfterFunc(50*time.Millisecond, cancel)
+				}
+				return run(name, cmd)
+			})
+			if tc.failAt > 0 {
+				daemon.FailAt(tc.failAt)
+			}
+			_, err := Start(ctx, docker.New("", daemon), testImage, []byte("guest program"), deploy.NewOutput(io.Discard))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Start = %v, want %q", err, tc.wantErr)
+			}
+			if got := daemon.Snapshot(); !reflect.DeepEqual(got, map[string]map[string]string{}) {
+				t.Errorf("snapshot after a failed Start = %v, want empty", got)
+			}
+		})
+	}
+}

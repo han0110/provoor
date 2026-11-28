@@ -1,0 +1,17 @@
+Profiles the proving cost per guest call stack of every test of a benchmark run or of a benchmarkoor configuration
+
+Usage:
+  provoor profile <run-dir | benchmarkoor-config> [flags]
+  provoor profile [command]
+
+Available Commands:
+  link        Renames a profile and its estimate to the id of a run with the same suite and guest ELF, so the UI links them
+  status      Prints as JSON whether the zkvm labels of a run map to an image, and its test, failure, pending, and missing test file counts of the profile
+
+Flags:
+  -c, --concurrency int   concurrent profiled tests (default 16)
+      --elf string        guest ELF source of a run directory, a local path or an http(s) URL
+      --ere-tag string    ere-server image tag, by default the one the zkvm labels map to
+  -h, --help              help for profile
+
+Use "provoor profile [command] --help" for more information about a command.

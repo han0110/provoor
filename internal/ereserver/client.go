@@ -1,5 +1,4 @@
-// Package ereserver estimates the proving cost of a guest program through an
-// ere-server, either one already reachable or a local container it starts.
+// Package ereserver estimates the proving cost of a guest program in a local ere-server container.
 package ereserver
 
 import (
@@ -9,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/google/pprof/profile"
@@ -20,77 +20,69 @@ import (
 const (
 	executeEstimatedCostPath = "/twirp/api.ZkvmService/ExecuteEstimatedCost"
 	profilePath              = "/twirp/api.ZkvmService/Profile"
-	healthPath               = "/health"
-	// protobufContentType selects the protobuf codec, since twirp answers any
-	// other content type in a JSON encoding of its own.
+	// Twirp answers any other content type in a JSON encoding of its own.
 	protobufContentType = "application/protobuf"
-	// errorBodyLimit caps how much of a failed response an error quotes.
-	errorBodyLimit = 4096
+	errorBodyLimit      = 4096
 )
 
-// Image returns the ere-server image reference for a zkVM and an image tag,
-// such as 0.18.0 or 77e2aae.
-func Image(zkvm, version string) string {
-	return "ghcr.io/eth-act/ere/ere-server-" + zkvm + ":" + version
+var ereVersions = map[string]map[string]string{
+	"openvm": {"v2.1.0-preview": "0.19.4"},
+	"zisk": {
+		"v1.2.0-alpha": "0.18.0",
+		// 77e2aae is an ere revision with no release.
+		"v1.3.0-alpha": "77e2aae",
+		"v1.3.1-alpha": "0.19.2",
+		"v1.3.2-alpha": "0.19.4",
+		"v1.4.0-alpha": "0.20.2",
+	},
 }
 
-// CostEstimation is one execution's cost per component and peak memory use.
+func Tag(zkvm, zkvmVersion string, profile bool) (string, error) {
+	tag, ok := ereVersions[zkvm][zkvmVersion]
+	if !ok || profile && !hasProfile(tag) {
+		return "", fmt.Errorf("no ere-server image is mapped to zkvm %q version %q", zkvm, zkvmVersion)
+	}
+	return tag, nil
+}
+
+// The Profile RPC starts at ere v0.19.1, and a revision is no release.
+func hasProfile(tag string) bool {
+	var version [3]int
+	_, err := fmt.Sscanf(tag, "%d.%d.%d", &version[0], &version[1], &version[2])
+	return err == nil && slices.Compare(version[:], []int{0, 19, 1}) >= 0
+}
+
+func Image(zkvm, tag string) string {
+	return "ghcr.io/eth-act/ere/ere-server-" + zkvm + ":" + tag
+}
+
 type CostEstimation struct {
-	// Cost is the cost per component. Each zkVM defines the unit.
 	Cost map[string]uint64 `json:"cost"`
 	// PeakHeapBytes is absent when the estimator cannot read the guest heap.
 	PeakHeapBytes *uint64 `json:"peak_heap_bytes,omitempty"`
-	// PeakStackBytes is the span of the guest stack pointer, which only a
-	// profile measures.
+	// Only a profile measures PeakStackBytes.
 	PeakStackBytes *uint64 `json:"peak_stack_bytes,omitempty"`
 }
 
-// CostProfile is a CostEstimation with the pprof profile that it sums.
 type CostProfile struct {
 	CostEstimation
-	// Pprof is the pprof protobuf with the cost per guest call stack. A pprof
-	// file holds it gzipped.
+	// Pprof is not gzipped, unlike a pprof file.
 	Pprof []byte
 }
 
-// GuestError is a deterministic failure reported by the zkVM for one input.
-// The server keeps serving, so another input can still succeed.
+// GuestError is deterministic for its input, and the server keeps serving.
 type GuestError struct{ Message string }
 
 func (e *GuestError) Error() string { return e.Message }
 
-// Client calls one ere-server over Twirp.
 type Client struct {
-	// BaseURL is the server origin, such as http://127.0.0.1:4174.
 	BaseURL string
-	// HTTP runs the requests. An estimation takes as long as the guest needs,
-	// so its timeout comes from the context instead.
+	// An estimation takes as long as the guest needs, so the context sets its timeout.
 	HTTP *http.Client
 }
 
-// Health reports whether the server accepts work.
-func (c *Client) Health(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(healthPath), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health status %d: %s", resp.StatusCode, readBody(resp.Body))
-	}
-	return nil
-}
-
-// ExecuteEstimatedCost executes the guest program on stdin and returns what
-// the execution costs. A failure of the guest itself comes back as a
-// *GuestError, every other failure as a transport error.
 func (c *Client) ExecuteEstimatedCost(ctx context.Context, stdin []byte) (*CostEstimation, error) {
-	// input_proofs stays unset, since every backend refuses proof composition
-	// for an estimation.
+	// Each backend refuses input_proofs for an estimation.
 	request := &api.ExecuteEstimatedCostRequest{InputStdin: stdin}
 	var response api.ExecuteEstimatedCostResponse
 	if err := c.post(ctx, executeEstimatedCostPath, "execute_estimated_cost", request, &response); err != nil {
@@ -98,7 +90,6 @@ func (c *Client) ExecuteEstimatedCost(ctx context.Context, stdin []byte) (*CostE
 	}
 	switch result := response.Result.(type) {
 	case *api.ExecuteEstimatedCostResponse_Ok:
-		// An estimation without a cost kind has nothing to record.
 		if len(result.Ok.Cost) == 0 {
 			return nil, errors.New("execute_estimated_cost returned no cost")
 		}
@@ -110,8 +101,6 @@ func (c *Client) ExecuteEstimatedCost(ctx context.Context, stdin []byte) (*CostE
 	}
 }
 
-// Profile executes the guest program on stdin as ExecuteEstimatedCost does,
-// and also returns the pprof profile of the execution.
 func (c *Client) Profile(ctx context.Context, stdin []byte) (*CostProfile, error) {
 	request := &api.ProfileRequest{InputStdin: stdin}
 	var response api.ProfileResponse
@@ -124,8 +113,7 @@ func (c *Client) Profile(ctx context.Context, stdin []byte) (*CostProfile, error
 		if err != nil {
 			return nil, err
 		}
-		// The peaks are copies, so the CostEstimation holds no reference to
-		// the response.
+		// The copies keep the CostEstimation free of references to the response.
 		peakHeapBytes, peakStackBytes := result.Ok.PeakHeapBytes, result.Ok.PeakStackBytes
 		return &CostProfile{
 			CostEstimation: CostEstimation{Cost: cost, PeakHeapBytes: &peakHeapBytes, PeakStackBytes: &peakStackBytes},
@@ -138,8 +126,7 @@ func (c *Client) Profile(ctx context.Context, stdin []byte) (*CostProfile, error
 	}
 }
 
-// profileCost sums each cost.<component> sample type of a pprof profile over
-// all samples. It is a port of CostProfile::cost_estimation in
+// profileCost ports CostProfile::cost_estimation of
 // https://github.com/eth-act/ere/blob/v0.19.4/crates/prover/core/src/cost.rs#L188-L208.
 func profileCost(encoded []byte) (map[string]uint64, error) {
 	pprof, err := profile.ParseData(encoded)
@@ -158,21 +145,18 @@ func profileCost(encoded []byte) (map[string]uint64, error) {
 		}
 		cost[component] = sum
 	}
-	// A profile without a cost component has nothing to record.
 	if len(cost) == 0 {
 		return nil, errors.New("profile returned no cost")
 	}
 	return cost, nil
 }
 
-// post sends request to the Twirp method at path and decodes the answer into
-// response. method names the call in the errors.
 func (c *Client) post(ctx context.Context, path, method string, request, response proto.Message) error {
 	payload, err := proto.Marshal(request)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url(path), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -193,10 +177,6 @@ func (c *Client) post(ctx context.Context, path, method string, request, respons
 		return fmt.Errorf("decoding the %s response: %w", method, err)
 	}
 	return nil
-}
-
-func (c *Client) url(path string) string {
-	return strings.TrimRight(c.BaseURL, "/") + path
 }
 
 func readBody(body io.Reader) string {

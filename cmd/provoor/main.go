@@ -1,14 +1,10 @@
-// Command provoor deploys zkVM proving clusters and forwards benchmark
-// requests to them.
+// Command provoor deploys zkVM proving clusters and forwards benchmark requests to them.
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -17,178 +13,137 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/han0110/provoor/internal/cluster"
+	"github.com/han0110/provoor/internal/deploy"
+	"github.com/han0110/provoor/internal/docker"
 	"github.com/han0110/provoor/internal/estimate"
 	"github.com/han0110/provoor/internal/openvm"
+	"github.com/han0110/provoor/internal/prove"
 	"github.com/han0110/provoor/internal/serve"
 	"github.com/han0110/provoor/internal/zisk"
 )
 
-// version is stamped at build time with -ldflags "-X main.version=<tag>".
+// version is set at build time with -ldflags "-X main.version=<tag>".
 var version = "dev"
 
-// backend is the deploy lifecycle every zkVM package provides.
-type backend interface {
-	Up(ctx context.Context, w io.Writer) error
-	Down(ctx context.Context, w io.Writer) error
-	Containers() []cluster.Deployed
-}
-
-func main() {
+func newRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "provoor",
 		Short:        "Deploys zkVM proving clusters and forwards benchmark requests to them",
 		Version:      version,
 		SilenceUsage: true,
 	}
+	var volumes bool
+	down := clusterCommand("down", "Stops and removes the proving cluster containers", false,
+		func(ctx context.Context, b deploy.Backend, w io.Writer) error { return engine.Down(ctx, b, volumes, w) })
+	down.Flags().BoolVar(&volumes, "volumes", false, "remove the cache volumes too")
 	root.AddCommand(
-		clusterCommand("up", "Deploys the proving cluster and blocks until it is ready", backend.Up),
-		clusterCommand("down", "Stops and removes the proving cluster containers", backend.Down),
+		clusterCommand("up", "Deploys the proving cluster and blocks until it is ready", false, engine.Up),
+		down,
 		psCommand(),
 		logsCommand(),
 		serveCommand(),
-		estimateCommand("estimate", "Estimates the proving cost of every test of a benchmark run or of a benchmarkoor configuration",
+		estimateCommand(estimate.Estimate, "Estimates the proving cost of every test of a benchmark run or of a benchmarkoor configuration",
 			"Renames an estimate to the id of a run with the same suite and guest ELF, so the UI links them",
-			"concurrent estimations", estimate.Run, estimate.Link, estimate.Status),
-		estimateCommand("profile", "Profiles the proving cost per guest call stack of every test of a benchmark run or of a benchmarkoor configuration",
+			"concurrent estimations"),
+		estimateCommand(estimate.Profile, "Profiles the proving cost per guest call stack of every test of a benchmark run or of a benchmarkoor configuration",
 			"Renames a profile and its estimate to the id of a run with the same suite and guest ELF, so the UI links them",
-			"concurrent profiled tests", estimate.Profile, estimate.LinkProfile, estimate.ProfileStatus),
+			"concurrent profiled tests"),
 	)
+	return root
+}
 
+func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// Restoring the default disposition after the first signal lets a second
-	// interrupt end a cleanup that does not return.
+	// A second signal kills a cleanup that hangs.
 	go func() {
 		<-ctx.Done()
 		stop()
 	}()
 
-	if err := root.ExecuteContext(ctx); err != nil {
+	if err := newRoot().ExecuteContext(ctx); err != nil {
 		os.Exit(1)
 	}
 }
 
-func clusterCommand(use, short string, run func(backend, context.Context, io.Writer) error) *cobra.Command {
+var engine = deploy.Engine{Dial: docker.Dial}
+
+// A localDefault command without --config runs on the local daemon with a nil backend.
+func clusterCommand(use, short string, localDefault bool, run func(context.Context, deploy.Backend, io.Writer) error) *cobra.Command {
 	var configPath string
 	cmd := &cobra.Command{
 		Use:   use,
 		Short: short,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if localDefault && configPath == "" {
+				return run(cmd.Context(), nil, cmd.OutOrStdout())
+			}
 			b, err := loadBackend(configPath)
 			if err != nil {
 				return err
 			}
-			return run(b, cmd.Context(), cmd.OutOrStdout())
+			return run(cmd.Context(), b, cmd.OutOrStdout())
 		},
 	}
-	cmd.Flags().StringVar(&configPath, "config", "", "cluster configuration file")
-	_ = cmd.MarkFlagRequired("config")
+	usage := "cluster configuration file"
+	if localDefault {
+		usage += ", by default the local daemon"
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", usage)
+	if !localDefault {
+		_ = cmd.MarkFlagRequired("config")
+	}
 	return cmd
 }
 
-func loadBackend(path string) (backend, error) {
-	zkvm, err := cluster.Zkvm(path)
+type zkvmFuncs struct {
+	load func(path string) (deploy.Backend, error)
+	dial func(ctx context.Context, endpoint string, elf, verifyingKey []byte) (*prove.Prover, error)
+}
+
+var zkvms = map[string]zkvmFuncs{
+	"zisk":   {func(path string) (deploy.Backend, error) { return zisk.Load(path) }, zisk.Dial},
+	"openvm": {func(path string) (deploy.Backend, error) { return openvm.Load(path) }, openvm.Dial},
+}
+
+func lookupZkvm(name string) (zkvmFuncs, error) {
+	funcs, ok := zkvms[name]
+	if !ok {
+		return zkvmFuncs{}, fmt.Errorf("zkvm %q is not supported, only zisk and openvm", name)
+	}
+	return funcs, nil
+}
+
+func loadBackend(path string) (deploy.Backend, error) {
+	name, err := deploy.Zkvm(path)
 	if err != nil {
 		return nil, err
 	}
-	switch zkvm {
-	case "zisk":
-		return zisk.Load(path)
-	case "openvm":
-		return openvm.Load(path)
-	default:
-		return nil, fmt.Errorf("zkvm %q is not supported, only zisk and openvm", zkvm)
-	}
-}
-
-// selectContainers is the container selection a configuration deploys, nil
-// when none is given, which selects every container the label marks instead.
-func selectContainers(configPath string) ([]cluster.Deployed, error) {
-	if configPath == "" {
-		return nil, nil
-	}
-	b, err := loadBackend(configPath)
+	funcs, err := lookupZkvm(name)
 	if err != nil {
 		return nil, err
 	}
-	return b.Containers(), nil
-}
-
-// dialSelection dials the hosts a selection names in configuration order, or
-// the local daemon when no configuration selects them.
-func dialSelection(ctx context.Context, selection []cluster.Deployed) (*cluster.Hosts, error) {
-	destinations := []string{""}
-	if len(selection) > 0 {
-		destinations = make([]string, len(selection))
-		for i, deployed := range selection {
-			destinations[i] = deployed.SSH
-		}
-	}
-	return cluster.DialHosts(ctx, destinations)
+	return funcs.load(path)
 }
 
 func psCommand() *cobra.Command {
-	var (
-		configPath string
-		all        bool
-	)
-	cmd := &cobra.Command{
-		Use:   "ps",
-		Short: "Lists the containers provoor deployed",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			selection, err := selectContainers(configPath)
-			if err != nil {
-				return err
-			}
-			hosts, err := dialSelection(cmd.Context(), selection)
-			if err != nil {
-				return err
-			}
-			defer hosts.Close()
-			listed, err := cluster.List(cmd.Context(), hosts, selection, all)
-			if err != nil {
-				return err
-			}
-			return cluster.WriteTable(cmd.OutOrStdout(), listed)
-		},
-	}
-	cmd.Flags().StringVar(&configPath, "config", "", "cluster configuration file, by default the local daemon")
+	var all bool
+	cmd := clusterCommand("ps", "Lists the containers provoor deployed", true,
+		func(ctx context.Context, b deploy.Backend, w io.Writer) error { return engine.Ps(ctx, b, all, w) })
 	cmd.Flags().BoolVarP(&all, "all", "a", false, "list the stopped containers too")
 	return cmd
 }
 
 func logsCommand() *cobra.Command {
 	var (
-		configPath string
 		follow     bool
 		timestamps bool
 	)
-	cmd := &cobra.Command{
-		Use:   "logs",
-		Short: "Prints the logs of the deployed cluster containers",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			selection, err := selectContainers(configPath)
-			if err != nil {
-				return err
-			}
-			hosts, err := dialSelection(cmd.Context(), selection)
-			if err != nil {
-				return err
-			}
-			defer hosts.Close()
-			// A stopped container still holds the log of its last run.
-			listed, err := cluster.List(cmd.Context(), hosts, selection, true)
-			if err != nil {
-				return err
-			}
-			return cluster.StreamLogs(cmd.Context(), hosts, listed, follow, timestamps, cmd.OutOrStdout())
-		},
-	}
-	cmd.Flags().StringVar(&configPath, "config", "", "cluster configuration file, by default the local daemon")
+	cmd := clusterCommand("logs", "Prints the logs of the deployed cluster containers", true,
+		func(ctx context.Context, b deploy.Backend, w io.Writer) error {
+			return engine.Logs(ctx, b, follow, timestamps, w)
+		})
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep streaming until interrupted")
 	cmd.Flags().BoolVarP(&timestamps, "timestamps", "t", false, "print the timestamp of every line")
 	cmd.AddCommand(logsDumpCommand())
@@ -197,32 +152,16 @@ func logsCommand() *cobra.Command {
 
 func logsDumpCommand() *cobra.Command {
 	var (
-		runDir     string
-		configPath string
-		sudo       bool
+		runDir string
+		sudo   bool
 	)
-	cmd := &cobra.Command{
-		Use:   "dump",
-		Short: "Writes the journal of the coordinator and every worker for a run's time window into the run directory",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			b, err := loadBackend(configPath)
-			if err != nil {
-				return err
-			}
-			since, until, err := cluster.RunWindow(runDir)
-			if err != nil {
-				return err
-			}
-			return cluster.DumpJournals(cmd.Context(), b.Containers(), runDir, since, until, sudo, cmd.OutOrStdout())
-		},
-	}
+	cmd := clusterCommand("dump", "Writes the journal of the coordinator and every worker for a run's time window into the run directory", false,
+		func(ctx context.Context, b deploy.Backend, w io.Writer) error {
+			return deploy.Dump(ctx, b, runDir, sudo, w)
+		})
 	cmd.Flags().StringVar(&runDir, "run", "", "benchmark run directory, which names the time window")
-	cmd.Flags().StringVar(&configPath, "config", "", "cluster configuration file")
 	cmd.Flags().BoolVar(&sudo, "sudo", false, "run journalctl under sudo -n on the remote hosts")
-	for _, flag := range []string{"run", "config"} {
-		_ = cmd.MarkFlagRequired(flag)
-	}
+	_ = cmd.MarkFlagRequired("run")
 	return cmd
 }
 
@@ -242,79 +181,38 @@ func serveCommand() *cobra.Command {
 		Short: "Forwards benchmark requests to the proving cluster over JSON-RPC",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if zkvm != "zisk" && zkvm != "openvm" {
-				return fmt.Errorf("zkvm %q is not supported, only zisk and openvm", zkvm)
+			funcs, err := lookupZkvm(zkvm)
+			if err != nil {
+				return err
 			}
 			if onClusterError != "fail-test" && onClusterError != "fail-run" {
 				return fmt.Errorf("on-cluster-error %q is not fail-test or fail-run", onClusterError)
 			}
+			if timeout <= 0 {
+				return fmt.Errorf("timeout %s is not positive, pass a duration such as %s", timeout, prove.DefaultBudget)
+			}
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
 
-			elf, err := cluster.ResolveSource(ctx, elfSource)
+			elf, verifyingKey, err := deploy.ResolveGuest(ctx, deploy.Guest{ELF: elfSource, VK: verifyingKeySource})
 			if err != nil {
 				return err
 			}
-			programVK, err := cluster.ResolveSource(ctx, verifyingKeySource)
+			prover, err := funcs.dial(ctx, coordinatorEndpoint, elf, verifyingKey)
 			if err != nil {
 				return err
 			}
-			// The dial provisions the guest on the cluster, and the readiness
-			// wait covers a cluster that cannot take work yet.
-			var prover serve.Prover
-			var provisioned string
-			switch zkvm {
-			case "zisk":
-				client, err := zisk.Dial(ctx, coordinatorEndpoint, elf, programVK)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = client.Close() }()
-				prover, provisioned = client, fmt.Sprintf("registered, hash %s", client.HashID)
-			case "openvm":
-				client, err := openvm.Dial(ctx, coordinatorEndpoint, elf, programVK)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = client.Close() }()
-				prover, provisioned = client, fmt.Sprintf("provisioned, program %s", client.ProgramName)
-			}
-			if err := prover.WaitReady(ctx); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "stateless validator %s %s\n", statelessValidator, provisioned)
-
+			defer func() { _ = prover.Close() }()
 			server := &serve.Server{
-				Prover:                prover,
-				ClientVersion:         cluster.GuestELFName(elfSource),
-				ProveTimeout:          timeout,
-				FailRunOnClusterError: onClusterError == "fail-run",
-				Output:                out,
-				Exit:                  os.Exit,
+				Prover:        prover,
+				ClientVersion: deploy.GuestELFName(elfSource),
+				Budget:        timeout,
+				FailRun:       onClusterError == "fail-run",
+				Out:           out,
+				Exit:          os.Exit,
 			}
-			warmupStart := time.Now()
-			if err := server.Warmup(ctx); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "prover warmed in %s\n", time.Since(warmupStart).Round(time.Second))
-
-			// The port opens only after verification, setup, and warmup, so a
-			// readiness poll cannot race the first proof.
-			listener, err := net.Listen("tcp", listen)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "listening on %s\n", listener.Addr())
-			httpServer := &http.Server{Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
-			go func() {
-				<-ctx.Done()
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = httpServer.Shutdown(shutdownCtx)
-			}()
-			if err := httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-				return err
-			}
-			return nil
+			prover.Logf = server.Logf
+			server.Logf("stateless validator %s provisioned, %s", statelessValidator, prover.Cluster)
+			return server.Run(ctx, listen)
 		},
 	}
 	cmd.Flags().StringVar(&zkvm, "zkvm", "", "proving backend, zisk or openvm")
@@ -323,7 +221,7 @@ func serveCommand() *cobra.Command {
 	cmd.Flags().StringVar(&verifyingKeySource, "vk", "", "guest verifying key source, a local path or an http(s) URL")
 	cmd.Flags().StringVar(&coordinatorEndpoint, "coordinator-endpoint", "", "coordinator API endpoint, for example http://10.0.0.1:7000")
 	cmd.Flags().StringVar(&listen, "listen", ":8551", "listen address")
-	cmd.Flags().DurationVar(&timeout, "timeout", cluster.DefaultProveTimeout, "per-proof timeout")
+	cmd.Flags().DurationVar(&timeout, "timeout", prove.DefaultBudget, "per-proof timeout")
 	cmd.Flags().StringVar(&onClusterError, "on-cluster-error", "fail-test", "fail-test answers an error and continues, fail-run exits")
 	for _, flag := range []string{"zkvm", "stateless-validator", "elf", "vk", "coordinator-endpoint"} {
 		_ = cmd.MarkFlagRequired(flag)
@@ -331,52 +229,40 @@ func serveCommand() *cobra.Command {
 	return cmd
 }
 
-func estimateCommand(name, short, linkShort, concurrencyUsage string,
-	run func(ctx context.Context, target, ereTag, elfURL string, concurrency int, output io.Writer) error,
-	link func(ctx context.Context, runDir, estimateDir string, output io.Writer) error,
-	status func(runDir string, output io.Writer) error,
-) *cobra.Command {
+func estimateCommand(kind estimate.Kind, short, linkShort, concurrencyUsage string) *cobra.Command {
 	var (
 		ereTag      string
 		elfSource   string
 		concurrency int
 	)
 	cmd := &cobra.Command{
-		Use:   name + " <run-dir | benchmarkoor-config>",
+		Use:   kind.Name + " <run-dir | benchmarkoor-config>",
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if concurrency < 1 {
 				return fmt.Errorf("concurrency %d is not a positive count", concurrency)
 			}
-			return run(cmd.Context(), args[0], ereTag, elfSource, concurrency, cmd.OutOrStdout())
+			return kind.Run(cmd.Context(), args[0], ereTag, elfSource, concurrency, cmd.OutOrStdout())
 		},
 	}
 	cmd.Flags().StringVar(&ereTag, "ere-tag", "", "ere-server image tag, by default the one the zkvm labels map to")
 	cmd.Flags().StringVar(&elfSource, "elf", "", "guest ELF source of a run directory, a local path or an http(s) URL")
 	cmd.Flags().IntVarP(&concurrency, "concurrency", "c", min(16, runtime.NumCPU()), concurrencyUsage)
-	cmd.AddCommand(estimateLinkCommand(name, linkShort, link), estimateStatusCommand(name, status))
-	return cmd
-}
-
-func estimateStatusCommand(name string, status func(runDir string, output io.Writer) error) *cobra.Command {
-	return &cobra.Command{
-		Use:   "status <run-dir>",
-		Short: "Prints as JSON whether the zkvm labels of a run map to an image, and its test, failure, pending, and missing test file counts of the " + name,
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return status(args[0], cmd.OutOrStdout())
-		},
-	}
-}
-
-func estimateLinkCommand(name, short string, link func(ctx context.Context, runDir, estimateDir string, output io.Writer) error) *cobra.Command {
-	return &cobra.Command{
-		Use:   "link <run-dir> <" + name + "-dir>",
-		Short: short,
+	cmd.AddCommand(&cobra.Command{
+		Use:   "link <run-dir> <" + kind.Name + "-dir>",
+		Short: linkShort,
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return link(cmd.Context(), args[0], args[1], cmd.OutOrStdout())
+			return kind.Link(cmd.Context(), args[0], args[1], cmd.OutOrStdout())
 		},
-	}
+	}, &cobra.Command{
+		Use:   "status <run-dir>",
+		Short: "Prints as JSON whether the zkvm labels of a run map to an image, and its test, failure, pending, and missing test file counts of the " + kind.Name,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return kind.Status(args[0], cmd.OutOrStdout())
+		},
+	})
+	return cmd
 }

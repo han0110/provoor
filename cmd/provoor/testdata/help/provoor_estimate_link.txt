@@ -1,0 +1,7 @@
+Renames an estimate to the id of a run with the same suite and guest ELF, so the UI links them
+
+Usage:
+  provoor estimate link <run-dir> <estimate-dir> [flags]
+
+Flags:
+  -h, --help   help for link

@@ -1,0 +1,30 @@
+{
+  "proof_pipeline": {
+    "proof_start_time": "2026-09-03T10:00:00Z",
+    "app_proofs": [
+      {"worker_id": 0, "dispatched_at_ms": 1788429600010, "worker_start_ms": 1788429600020, "worker_end_ms": 1788429601690, "completed_at_ms": 1788429601700,
+       "segment_start": 24, "segment_end": 24, "queue_wait_ms": 200, "metered_time_ms": 300, "prove_time_ms": 1140, "fastfwd_time_ms": 40, "stark_prove_time_ms": 1100,
+       "sub_metrics": {"execute_preflight_time_ms": 30.2, "postflight_time_ms": 60, "trace_gen_time_ms": 40, "prover.main_trace_commit_time_ms": 90,
+         "prover.rap_constraints.logup_gkr_time_ms": 270, "prover.rap_constraints.round0_time_ms": 280, "prover.rap_constraints.mle_rounds_time_ms": 50, "prover.openings_time_ms": 250}},
+      {"worker_id": 5, "worker_start_ms": 1788429599650, "worker_end_ms": 1788429600295, "completed_at_ms": 1788429600300,
+       "segment_start": 7, "segment_end": 7, "metered_time_ms": 100, "prove_time_ms": 690, "fastfwd_time_ms": 400, "stark_prove_time_ms": 250},
+      {"worker_id": 5, "worker_start_ms": 1788429600700, "worker_end_ms": 1788429600900, "completed_at_ms": 1788429600920,
+       "segment_start": 12, "segment_end": 12, "queue_wait_ms": 50, "metered_time_ms": 150, "prove_time_ms": 200, "stark_prove_time_ms": 200},
+      {"worker_id": 0, "worker_start_ms": 1788429605000, "worker_end_ms": 1788429606230, "completed_at_ms": 1788429606200,
+       "segment_start": 30, "segment_end": 30, "stark_prove_time_ms": 1000}
+    ],
+    "leaf_proofs": [
+      {"worker_id": 5, "dispatched_at_ms": 1788429602150, "worker_start_ms": 1788429602160, "worker_end_ms": 1788429602480, "completed_at_ms": 1788429602500,
+       "segment_start": 24, "segment_end": 27, "prove_time_ms": 300, "sub_metrics": {"trace_gen_time_ms": 19.6, "prover.unlabelled_time_ms": 500}}
+    ],
+    "internal_proofs": [
+      {"worker_id": 0, "dispatched_at_ms": 1788429603100, "worker_start_ms": 1788429603110, "worker_end_ms": 1788429603990, "completed_at_ms": 1788429604000,
+       "segment_start": 0, "segment_end": 229, "layer_idx": 2, "prove_time_ms": 600, "compression_time_ms": 250,
+       "sub_metrics": {"trace_gen_time_ms": 80}, "wrap_sub_metrics": {"trace_gen_time_ms": 35, "prover.openings_time_ms": 90}}
+    ]
+  },
+  "workers": {"num_workers": 2, "expected_num_workers": 2, "workers": [
+    [5, {"worker_url": "http://10.0.0.2:8002", "last_seen": "2026-09-03T10:00:00Z", "worker_role": "full"}],
+    [0, {"worker_url": "http://10.0.0.1:8001", "last_seen": "2026-09-03T10:00:00Z", "worker_role": "full"}]
+  ]}
+}

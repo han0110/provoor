@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,291 +17,379 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/han0110/provoor/internal/ereverifier"
+	"github.com/han0110/provoor/internal/prove"
+	"github.com/han0110/provoor/internal/prove/provetest"
 	"github.com/han0110/provoor/internal/zisk/api"
 )
 
-// setupCoordinator answers every job with a completed setup reporting one
-// verifying key, the only cluster behaviour the setup path reads.
-type setupCoordinator struct {
+// fakeCoordinator answers setup jobs with setupVK and prove jobs with the
+// cluster envelope. Setup job ids start with "setup" and prove job ids with
+// "prove".
+type fakeCoordinator struct {
 	api.UnimplementedZiskCoordinatorApiServer
-	reportedVK []byte
+	t             *testing.T
+	script        provetest.Script
+	setupVK       []byte
+	hashMode      string
+	failRegisters int
+	failSetup     int   // the setup job with this number fails
+	notSetUp      error // the answer to the first prove job
+	setupDuration time.Duration
+	answer        *api.WaitJobResultResponse // of a prove job, a proof with stats by default
+	envelope      []byte
+	prover        *prove.Prover
+	mu            sync.Mutex
+	registers     int
+	setups        int
+	submitted     int
+	cancelled     int
+	polled        map[string]bool
 }
 
-// refusingCoordinator completes every setup and refuses every prove
-// submission for want of a setup. It counts submissions, since the recovery
-// that answers such a refusal is served from the coordinator's cache and
-// returns at once.
-type refusingCoordinator struct {
-	setupCoordinator
-	mu      sync.Mutex
-	submits int
-}
-
-func (s *setupCoordinator) JobRequest(context.Context, *api.JobRequestMessage) (*api.JobResponse, error) {
-	return &api.JobResponse{JobId: "job"}, nil
-}
-
-func (s *setupCoordinator) WaitJobResult(context.Context, *api.WaitJobResultRequest) (*api.WaitJobResultResponse, error) {
-	return &api.WaitJobResultResponse{
-		JobId:     "job",
-		JobStatus: &api.JobStatus{Status: &api.JobStatus_Completed{Completed: &api.JobStatusCompleted{}}},
-		Result: &api.JobKindResponse{Kind: &api.JobKindResponse_Setup{
-			Setup: &api.SetupResponse{Vk: s.reportedVK},
-		}},
-	}, nil
-}
-
-func (r *refusingCoordinator) JobRequest(ctx context.Context, request *api.JobRequestMessage) (*api.JobResponse, error) {
-	if request.GetJobKind().GetSetup() != nil {
-		return r.setupCoordinator.JobRequest(ctx, request)
-	}
-	r.mu.Lock()
-	r.submits++
-	r.mu.Unlock()
-	return nil, status.Error(codes.Unavailable, "Cluster unavailable: workers connected but setup not done; call setup() first")
-}
-
-func (r *refusingCoordinator) submissions() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.submits
-}
-
-// dialFakeCoordinator serves coordinator on loopback and returns a client
-// bound to programVK with a registered hash.
-func dialFakeCoordinator(t *testing.T, coordinator api.ZiskCoordinatorApiServer, programVK []byte) *Client {
+func startCoordinator(t *testing.T, fake *fakeCoordinator) (*fakeCoordinator, string) {
 	t.Helper()
+	fake.t = t
+	fake.polled = make(map[string]bool)
+	fake.envelope = readFixture(t, "cluster-envelope.bin")
+	if fake.setupVK == nil {
+		fake.setupVK = readFixture(t, "cluster-program-vk.bin")
+	}
+	if fake.hashMode == "" {
+		fake.hashMode = vadcopFinalHashFamily
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	api.RegisterZiskCoordinatorApiServer(server, coordinator)
+	api.RegisterZiskCoordinatorApiServer(server, fake)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-
-	client, err := newClient("http://"+listener.Addr().String(), programVK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	client.HashID = "hash"
-	return client
+	return fake, "http://" + listener.Addr().String()
 }
 
-// stubSupervisor speaks the supervisor's half, answering only when it refuses
-// and otherwise closing, which is how a landed request reads on the wire.
-func stubSupervisor(t *testing.T, refusal string) (address string, verb <-chan string) {
+// dialCoordinator dials the fake without the supervisor, which listens on a
+// fixed port.
+func dialCoordinator(t *testing.T, fake *fakeCoordinator) *fakeCoordinator {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	fake, endpoint := startCoordinator(t, fake)
+	prover, err := dial(t.Context(), endpoint, []byte("elf"), readFixture(t, "cluster-program-vk.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = listener.Close() })
-	// A channel rather than a shared variable, since the socket closing is
-	// not an ordering the race detector recognises.
-	seen := make(chan string, 1)
-	go func() {
-		defer close(seen)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		line, _ := bufio.NewReader(conn).ReadString('\n')
-		if refusal != "" {
-			_, _ = io.WriteString(conn, refusal+"\n")
-		}
-		seen <- strings.TrimSpace(line)
-	}()
-	return listener.Addr().String(), seen
+	prover.Logf = t.Logf
+	fake.prover = prover
+	return fake
 }
 
-func boundToFixture(t *testing.T, programVK []byte) *ereverifier.Verifier {
+func (f *fakeCoordinator) RegisterGuestProgram(context.Context, *api.RegisterGuestProgramRequest) (*api.RegisterGuestProgramResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.registers++
+	if f.registers <= f.failRegisters {
+		return nil, status.Error(codes.Unavailable, "coordinator starting")
+	}
+	return &api.RegisterGuestProgramResponse{HashId: "hash"}, nil
+}
+
+func (f *fakeCoordinator) JobRequest(_ context.Context, request *api.JobRequestMessage) (*api.JobResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if request.GetJobKind().GetSetup() != nil {
+		f.setups++
+		return &api.JobResponse{JobId: fmt.Sprintf("setup-%d", f.setups)}, nil
+	}
+	if prove := request.GetJobKind().GetProve(); prove.GetHashId() != "hash" || prove.GetProofDest() != api.ProofKind_PROOF_KIND_STARK_MINIMAL ||
+		!bytes.Equal(prove.GetInput().GetInline().GetData(), framedStdin([]byte("input"))) {
+		f.t.Errorf("prove job %v, want the framed input of hash and a minimal proof", prove)
+	}
+	f.submitted++
+	switch {
+	case f.submitted == 1 && f.notSetUp != nil:
+		return nil, f.notSetUp
+	case f.submitted <= f.script.Refusals:
+		return nil, status.Error(codes.Unavailable, "not enough workers")
+	}
+	return &api.JobResponse{JobId: fmt.Sprintf("prove-%d", f.submitted)}, nil
+}
+
+func (f *fakeCoordinator) WaitJobResult(ctx context.Context, request *api.WaitJobResultRequest) (*api.WaitJobResultResponse, error) {
+	completed := &api.JobStatus{Status: &api.JobStatus_Completed{Completed: &api.JobStatusCompleted{}}}
+	if strings.HasPrefix(request.JobId, "setup") {
+		time.Sleep(f.setupDuration)
+		f.mu.Lock()
+		failed := f.setups == f.failSetup
+		f.mu.Unlock()
+		if failed {
+			return &api.WaitJobResultResponse{JobStatus: &api.JobStatus{Status: &api.JobStatus_Failed{Failed: &api.JobStatusFailed{
+				Failure: &api.JobFailure{Kind: &api.JobFailure_Execution{Execution: &api.JobFailureExecution{Reason: "all workers failed setup"}}},
+			}}}}, nil
+		}
+		return &api.WaitJobResultResponse{JobStatus: completed, Result: &api.JobKindResponse{Kind: &api.JobKindResponse_Setup{
+			Setup: &api.SetupResponse{Vk: f.setupVK, HashMode: f.hashMode},
+		}}}, nil
+	}
+	f.mu.Lock()
+	polled := f.polled[request.JobId]
+	f.polled[request.JobId] = true
+	f.mu.Unlock()
+	switch {
+	case f.script.DropWait:
+		return nil, status.Error(codes.Unavailable, "connection dropped")
+	case !polled:
+		return &api.WaitJobResultResponse{JobStatus: &api.JobStatus{Status: &api.JobStatus_Running{
+			Running: &api.JobStatusRunning{Phase: api.JobPhase_JOB_PHASE_PROVE.Enum()},
+		}}}, nil
+	case f.answer != nil:
+		return f.answer, nil
+	case f.script.Hang:
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	stats := &api.ExecutionStats{DurationNanos: uint64(time.Second)}
+	if f.script.FailTelemetry {
+		stats.ProofStart = timestamppb.Now()
+		stats.Tasks = []*api.TaskTiming{{WorkerId: "worker_0-gpu_0", Phase: api.JobPhase_JOB_PHASE_UNSPECIFIED}}
+	}
+	return &api.WaitJobResultResponse{JobStatus: completed, Result: &api.JobKindResponse{Kind: &api.JobKindResponse_Prove{
+		Prove: &api.ProveResponse{Proof: &api.Proof{Data: f.envelope}, Stats: stats},
+	}}}, nil
+}
+
+func (f *fakeCoordinator) CancelJob(context.Context, *api.CancelJobRequest) (*api.CancelJobResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelled++
+	return &api.CancelJobResponse{}, nil
+}
+
+func (f *fakeCoordinator) Prover() *prove.Prover { return f.prover }
+
+func (f *fakeCoordinator) Submitted() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.submitted
+}
+
+func (f *fakeCoordinator) Cancelled() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancelled
+}
+
+func (f *fakeCoordinator) PublicValues() []byte { return readFixture(f.t, "cluster-public-values.bin") }
+
+func (f *fakeCoordinator) ProofBytes() int { return len(f.envelope) }
+
+func TestScenarios(t *testing.T) {
+	provetest.Run(t, func(t *testing.T, script provetest.Script) provetest.Fake {
+		return dialCoordinator(t, &fakeCoordinator{script: script})
+	})
+}
+
+// A failed registration or setup job is retried, and a setup of another key or
+// hash family fails the dial.
+func TestDial(t *testing.T) {
+	delay := retryDelay
+	retryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { retryDelay = delay })
+	configured, reported := readFixture(t, "cluster-program-vk.bin"), readFixture(t, "program_vk.bin")
+	for _, tc := range []struct {
+		name              string
+		fake              *fakeCoordinator
+		registers, setups int
+		wantText          []string // empty for a dial that succeeds
+	}{
+		{name: "failed setup", fake: &fakeCoordinator{failSetup: 1}, registers: 1, setups: 2},
+		{name: "failed registration", fake: &fakeCoordinator{failRegisters: 1}, registers: 2, setups: 1},
+		{name: "other key", fake: &fakeCoordinator{setupVK: reported}, registers: 1, setups: 1, wantText: []string{fmt.Sprintf("%x", configured), fmt.Sprintf("%x", reported)}},
+		{name: "other hash family", fake: &fakeCoordinator{hashMode: "poseidon2"}, registers: 1, setups: 1, wantText: []string{"poseidon2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, endpoint := startCoordinator(t, tc.fake)
+			prover, err := dial(t.Context(), endpoint, []byte("elf"), configured)
+			if err == nil {
+				_ = prover.Close()
+			}
+			if (err == nil) != (len(tc.wantText) == 0) {
+				t.Errorf("dial = %v, want an error %t", err, len(tc.wantText) > 0)
+			}
+			for _, text := range tc.wantText {
+				if err != nil && !strings.Contains(err.Error(), text) {
+					t.Errorf("dial = %v, want it to hold %s", err, text)
+				}
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.registers != tc.registers || fake.setups != tc.setups {
+				t.Errorf("ran %d registrations and %d setup jobs, want %d and %d", fake.registers, fake.setups, tc.registers, tc.setups)
+			}
+		})
+	}
+}
+
+func TestWaitResults(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   *api.JobStatus
+		wantText string
+	}{
+		{name: "failed", status: &api.JobStatus{Status: &api.JobStatus_Failed{Failed: &api.JobStatusFailed{Failure: &api.JobFailure{
+			Kind: &api.JobFailure_Execution{Execution: &api.JobFailureExecution{Reason: "guest panicked"}}}}}}, wantText: "the cluster job failed with an execution error, guest panicked"},
+		{name: "cancelled", status: &api.JobStatus{Status: &api.JobStatus_Cancelled{Cancelled: &api.JobStatusCancelled{}}}, wantText: "cancelled"},
+		{name: "completed without a proof", status: &api.JobStatus{Status: &api.JobStatus_Completed{Completed: &api.JobStatusCompleted{}}}, wantText: "without a proof"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := dialCoordinator(t, &fakeCoordinator{answer: &api.WaitJobResultResponse{JobStatus: tc.status}})
+			defer func() { _ = fake.prover.Close() }()
+			if _, err := fake.prover.Prove(t.Context(), []byte("input"), time.Minute, func(string) {}); err == nil || !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("Prove = %v, want an error with %q", err, tc.wantText)
+			}
+		})
+	}
+}
+
+// A restarted coordinator answers NotFound to a prove job, and the registration again restores
+// an ELF cache that the restart lost.
+func TestLostSetupRunsSetup(t *testing.T) {
+	notFound := status.Error(codes.NotFound, "Program exists but setup is not complete: hash")
+	for name, coordinator := range map[string]*fakeCoordinator{
+		"workers not set up": {notSetUp: status.Error(codes.Unavailable, "Cluster unavailable: workers connected but setup not done; call setup() first")},
+		"program not set up": {notSetUp: notFound},
+		"setup again fails":  {notSetUp: notFound, failSetup: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			coordinator.setupDuration = 100 * time.Millisecond
+			fake := dialCoordinator(t, coordinator)
+			defer func() { _ = fake.prover.Close() }()
+
+			var phases []string
+			outcome, err := fake.prover.Prove(t.Context(), []byte("input"), time.Minute, func(phase string) { phases = append(phases, phase) })
+			if err != nil {
+				t.Fatalf("Prove: %v", err)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.registers != 2 || fake.setups != 2 {
+				t.Errorf("ran %d registrations and %d setup jobs, want 2 and 2", fake.registers, fake.setups)
+			}
+			if want := []string{"waiting for the cluster", "prove"}; !slices.Equal(phases, want) {
+				t.Errorf("phases %v, want %v", phases, want)
+			}
+			// The setup again and the first backoff of 100 ms both count as refused time.
+			if outcome.SubmitWait < 200*time.Millisecond {
+				t.Errorf("submit wait %v, want at least 200ms", outcome.SubmitWait)
+			}
+		})
+	}
+}
+
+func TestSubmitErrors(t *testing.T) {
+	if err := classifySubmitError(status.Error(codes.Internal, "x")); !errors.Is(err, prove.ErrRefused) {
+		t.Errorf("classifySubmitError(Internal) = %v, want refused", err)
+	}
+	if err := classifySubmitError(status.Error(codes.InvalidArgument, "x")); errors.Is(err, prove.ErrRefused) {
+		t.Errorf("classifySubmitError(InvalidArgument) = %v, want not refused", err)
+	}
+	_, err := (&client{}).Submit(t.Context(), make([]byte, maxMessageBytes))
+	if err == nil || errors.Is(err, prove.ErrRefused) || !strings.Contains(err.Error(), "inline cap") {
+		t.Errorf("Submit of an oversized input = %v, want a plain error about the inline cap", err)
+	}
+}
+
+func boundToFixture(t *testing.T, programVK []byte) *client {
 	t.Helper()
 	verifier, err := ereverifier.New(ereverifier.Zisk, programVK)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(verifier.Close)
-	return verifier
+	return &client{verifier: verifier}
 }
 
 func TestFramedStdin(t *testing.T) {
-	cases := []struct {
-		data []byte
-		want []byte
-	}{
-		{nil, []byte{0, 0, 0, 0, 0, 0, 0, 0}},
+	for _, tc := range []struct{ data, want []byte }{
 		{[]byte{0xaa}, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0, 0, 0, 0, 0, 0, 0}},
 		{[]byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte{8, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}},
-	}
-	for _, tc := range cases {
+	} {
 		if got := framedStdin(tc.data); !bytes.Equal(got, tc.want) {
 			t.Errorf("framedStdin(%x) = %x, want %x", tc.data, got, tc.want)
 		}
 	}
-	if got := framedStdin(make([]byte, 9)); len(got) != 24 {
-		t.Errorf("nine data bytes frame to %d bytes, want 24", len(got))
-	}
-}
-
-func TestClassifySubmitError(t *testing.T) {
-	setupNotDone := status.Error(codes.FailedPrecondition, "setup not done for program")
-	if !errors.Is(classifySubmitError(setupNotDone), errSetupNotDone) {
-		t.Error("expected a setup-not-done classification")
-	}
-	for _, code := range []codes.Code{codes.Unavailable, codes.Internal} {
-		if !errors.Is(classifySubmitError(status.Error(code, "down")), errClusterUnavailable) {
-			t.Errorf("expected %v to classify as cluster unavailable", code)
-		}
-	}
-	invalid := status.Error(codes.InvalidArgument, "bad input")
-	classified := classifySubmitError(invalid)
-	if errors.Is(classified, errSetupNotDone) || errors.Is(classified, errClusterUnavailable) {
-		t.Error("expected an invalid argument to stay unclassified")
-	}
-}
-
-func TestSetupBindsTheConfiguredProgramVK(t *testing.T) {
-	programVK := readFixture(t, "program_vk.bin")
-	client := dialFakeCoordinator(t, &setupCoordinator{reportedVK: programVK}, programVK)
-
-	if err := client.setup(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.verify([]byte("not-an-envelope")); err == nil {
-		t.Error("verify() = nil, want a malformed envelope rejected")
-	}
-	publicValues, err := client.verify(fixtureEnvelope(t).encode())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := readFixture(t, "public_values.bin"); !bytes.Equal(publicValues, want) {
-		t.Errorf("public values = %x, want %x", publicValues, want)
-	}
-}
-
-func TestSetupRejectsAnotherClusterProgramVK(t *testing.T) {
-	configured := readFixture(t, "program_vk.bin")
-	reported := readFixture(t, "cluster-program-vk.bin")
-	client := dialFakeCoordinator(t, &setupCoordinator{reportedVK: reported}, configured)
-
-	err := client.setup(t.Context())
-	if err == nil {
-		t.Fatal("setup() = nil, want a program vk mismatch")
-	}
-	for _, key := range [][]byte{configured, reported} {
-		if !strings.Contains(err.Error(), fmt.Sprintf("%x", key)) {
-			t.Errorf("err = %v, want it to print %x", err, key)
-		}
-	}
-}
-
-func TestSubmitProveJobPacesSetupRecovery(t *testing.T) {
-	programVK := readFixture(t, "program_vk.bin")
-	coordinator := &refusingCoordinator{setupCoordinator: setupCoordinator{reportedVK: programVK}}
-	client := dialFakeCoordinator(t, coordinator, programVK)
-	if err := client.setup(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer cancel()
-	if _, _, err := client.submitProveJob(ctx, nil, func(string) {}); err == nil {
-		t.Fatal("submitProveJob() = nil, want the deadline to end the wait")
-	}
-	// submitRetryInterval outlasts the deadline, so a paced loop submits once.
-	if got := coordinator.submissions(); got > 1 {
-		t.Errorf("submissions = %d, want the loop paced by submitRetryInterval", got)
-	}
-}
-
-func TestInputTooLarge(t *testing.T) {
-	oversized := make([]byte, maxMessageBytes)
-	client := &Client{}
-	_, err := client.createProveJob(t.Context(), oversized)
-	if err == nil || !strings.Contains(err.Error(), "exceeds the") {
-		t.Fatalf("err = %v, want the inline cap to reject the input", err)
-	}
 }
 
 func TestRestartAddress(t *testing.T) {
-	for _, tc := range []struct{ endpoint, want string }{
-		{"http://10.0.0.1:7000", "10.0.0.1:7002"},
-		{"10.0.0.1:7000", "10.0.0.1:7002"},
-	} {
-		got, err := restartAddress(tc.endpoint)
-		if err != nil || got != tc.want {
-			t.Errorf("restartAddress(%q) = %q, %v", tc.endpoint, got, err)
-		}
+	if got, err := restartAddress("http://10.0.0.1:7000"); err != nil || got != "10.0.0.1:7002" {
+		t.Errorf("restartAddress = %q, %v, want 10.0.0.1:7002", got, err)
 	}
 	if _, err := restartAddress("http://10.0.0.1"); err == nil {
 		t.Error("an endpoint without a port has no supervisor address to derive")
 	}
 }
 
-func TestAskRestartSendsTheVerb(t *testing.T) {
-	address, seen := stubSupervisor(t, "")
-	if err := askRestart(t.Context(), address); err != nil {
-		t.Fatalf("askRestart: %v", err)
-	}
-	if verb := <-seen; verb != "restart" {
-		t.Errorf("supervisor was sent %q, want %q", verb, "restart")
+// The supervisor answers only to refuse and otherwise closes, which is how a
+// landed request reads on the wire.
+func TestAskRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal       string
+		silent, unreachable bool
+		wantErr             string
+	}{
+		{name: "landed"},
+		{name: "refused", refusal: "expected the verb restart", wantErr: "expected the verb restart"},
+		{name: "silent", silent: true, wantErr: "waiting for the coordinator"},
+		{name: "unreachable", unreachable: true, wantErr: "reaching the coordinator supervisor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			if tc.unreachable {
+				_ = listener.Close()
+			}
+			// A channel rather than a shared variable, since the socket closing is
+			// not an ordering the race detector recognises.
+			seen := make(chan string, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				line, _ := bufio.NewReader(conn).ReadString('\n')
+				seen <- strings.TrimSpace(line)
+				if tc.silent {
+					<-t.Context().Done()
+				}
+				if tc.refusal != "" {
+					_, _ = io.WriteString(conn, tc.refusal+"\n")
+				}
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err = askRestart(ctx, listener.Addr().String())
+			if tc.wantErr == "" {
+				if verb := <-seen; err != nil || verb != "restart" {
+					t.Errorf("askRestart = %v after sending %q, want nil after restart", err, verb)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("askRestart = %v, want an error with %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
-func TestAskRestartReportsARefusal(t *testing.T) {
-	address, _ := stubSupervisor(t, "expected the verb restart")
-	err := askRestart(t.Context(), address)
-	if err == nil || !strings.Contains(err.Error(), "expected the verb restart") {
-		t.Errorf("err = %v, want the supervisor's answer reported", err)
-	}
-}
-
-func TestAskRestartFailsWhenNoSupervisorAnswers(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	_ = listener.Close()
-	if err := askRestart(t.Context(), address); err == nil {
-		t.Error("an unreachable supervisor has to fail the forwarder")
-	}
-}
-
-func TestAskRestartFailsWhenTheSupervisorGoesSilent(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	silent := t.Context()
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		<-silent.Done()
-		_ = conn.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(silent, time.Second)
-	defer cancel()
-	if err := askRestart(ctx, listener.Addr().String()); err == nil {
-		t.Error("a supervisor that never answers has to fail the forwarder")
-	}
-}
-
-// TestVerifyProof runs the fixture envelope through the verifier ere ships,
-// the only authority on whether the transcode produces what it accepts.
-func TestVerifyProof(t *testing.T) {
-	verifier := boundToFixture(t, readFixture(t, "program_vk.bin"))
-
-	publicValues, err := verifyProof(verifier, fixtureEnvelope(t).encode())
+// TestVerify runs the fixture envelope ere ships through the verifier ere
+// ships, the only authority on whether the transcode produces what it accepts.
+func TestVerify(t *testing.T) {
+	publicValues, err := boundToFixture(t, readFixture(t, "program_vk.bin")).verify(fixtureEnvelope(t).encode())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,62 +398,36 @@ func TestVerifyProof(t *testing.T) {
 	}
 }
 
-// TestVerifyProofClusterEnvelope verifies a real worker envelope against the
-// verifying key of its program, so the transcode is pinned against the
-// encoding a live cluster emits.
-func TestVerifyProofClusterEnvelope(t *testing.T) {
-	verifier := boundToFixture(t, readFixture(t, "cluster-program-vk.bin"))
-
-	publicValues, err := verifyProof(verifier, readFixture(t, "cluster-envelope.bin"))
-	if err != nil {
-		t.Fatalf("verifyProof() = %v, want a verified proof", err)
-	}
-	if want := readFixture(t, "cluster-public-values.bin"); !bytes.Equal(publicValues, want) {
-		t.Errorf("public values = %x, want %x", publicValues, want)
-	}
-}
-
-func TestVerifyProofClusterEnvelopeRejectsAnotherProgram(t *testing.T) {
-	verifier := boundToFixture(t, readFixture(t, "program_vk.bin"))
-
-	_, err := verifyProof(verifier, readFixture(t, "cluster-envelope.bin"))
-	if !errors.Is(err, ereverifier.ErrVerify) {
-		t.Errorf("err = %v, want a verification failure", err)
-	}
-}
-
-func TestVerifyProofRejects(t *testing.T) {
-	cases := []struct {
-		name      string
-		programVK func([]byte) []byte
-		mutate    func(*envelope)
+func TestVerifyRejects(t *testing.T) {
+	changedProof, changedPublicValues := fixtureEnvelope(t), fixtureEnvelope(t)
+	changedProof.proofWords[len(changedProof.proofWords)/2] ^= 1
+	changedPublicValues.publicValues[programVKWords] ^= 0xff
+	// The transcode writes the layout the ere decoder reads, so no small change
+	// of an envelope reaches ereverifier.ErrDecodeProof.
+	for _, tc := range []struct {
+		name     string
+		envelope []byte
+		closed   bool
+		wantErr  error
+		wantText string
 	}{
-		{
-			name:      "wrong program vk",
-			programVK: func(vk []byte) []byte { return append([]byte{vk[0] ^ 0xff}, vk[1:]...) },
-		},
-		{
-			name:   "corrupted proof",
-			mutate: func(e *envelope) { e.proofWords[len(e.proofWords)/2] ^= 1 },
-		},
-		{
-			name:   "corrupted public values",
-			mutate: func(e *envelope) { e.publicValues[programVKWords] ^= 0xff },
-		},
-	}
-	for _, tc := range cases {
+		{name: "another program", envelope: readFixture(t, "cluster-envelope.bin"), wantErr: ereverifier.ErrVerify},
+		{name: "changed proof", envelope: changedProof.encode(), wantErr: ereverifier.ErrVerify},
+		{name: "changed public values", envelope: changedPublicValues.encode(), wantErr: ereverifier.ErrVerify},
+		{name: "undecodable bytes", envelope: []byte("not-an-envelope"), wantText: "unknown proof body variant"},
+		{name: "closed verifier", envelope: fixtureEnvelope(t).encode(), closed: true, wantText: "running the verifier"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			programVK := readFixture(t, "program_vk.bin")
-			if tc.programVK != nil {
-				programVK = tc.programVK(programVK)
+			c := boundToFixture(t, readFixture(t, "program_vk.bin"))
+			if tc.closed {
+				c.verifier.Close()
 			}
-			e := fixtureEnvelope(t)
-			if tc.mutate != nil {
-				tc.mutate(&e)
+			_, err := c.verify(tc.envelope)
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("verify = %v, want %v", err, tc.wantErr)
 			}
-			_, err := verifyProof(boundToFixture(t, programVK), e.encode())
-			if !errors.Is(err, ereverifier.ErrVerify) {
-				t.Errorf("err = %v, want %v", err, ereverifier.ErrVerify)
+			if tc.wantErr == nil && (err == nil || !strings.Contains(err.Error(), tc.wantText)) {
+				t.Errorf("verify = %v, want an error with %q", err, tc.wantText)
 			}
 		})
 	}

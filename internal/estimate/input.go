@@ -20,59 +20,58 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// runConfig is what a run's config.json says about the run, the guest program
-// it benchmarked, and the fixtures it ran.
-type runConfig struct {
-	Timestamp int64
-	SuiteHash string
-	Instance  instance
-	Metadata  config.MetadataConfig
-	ELFSource string
+// runInstance keeps extra_args out of the artifact, which embeds only instance.
+type runInstance struct {
+	instance
+	ExtraArgs []string `json:"extra_args"`
 }
 
-// readRunConfig reads the run's config.json.
-func readRunConfig(runDir string) (*runConfig, error) {
-	data, err := os.ReadFile(filepath.Join(runDir, "config.json"))
+type runConfig struct {
+	Timestamp int64                 `json:"timestamp"`
+	SuiteHash string                `json:"suite_hash"`
+	Instance  runInstance           `json:"instance"`
+	Metadata  config.MetadataConfig `json:"metadata"`
+	ELFSource string                `json:"-"`
+
+	dir string
+}
+
+func readRunConfig(dir string) (*runConfig, error) {
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	return parseRunConfig(data)
-}
-
-// parseRunConfig takes the timestamp, the suite hash, the instance, the labels,
-// and the guest ELF source of a run from its config.json.
-func parseRunConfig(data []byte) (*runConfig, error) {
-	var parsed struct {
-		Timestamp int64  `json:"timestamp"`
-		SuiteHash string `json:"suite_hash"`
-		Instance  struct {
-			ID        string   `json:"id"`
-			Client    string   `json:"client"`
-			ExtraArgs []string `json:"extra_args"`
-		} `json:"instance"`
-		Metadata config.MetadataConfig `json:"metadata"`
-	}
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
 		return nil, err
 	}
-	if parsed.Metadata.Labels["zkvm"] == "" {
+	run, err := parseRunConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	run.dir = dir
+	return run, nil
+}
+
+func (r *runConfig) resultsDir() string { return filepath.Dir(filepath.Dir(r.dir)) }
+
+func (r *runConfig) id() string { return filepath.Base(r.dir) }
+
+func parseRunConfig(data []byte) (*runConfig, error) {
+	run := &runConfig{}
+	if err := json.Unmarshal(data, run); err != nil {
+		return nil, err
+	}
+	if run.Metadata.Labels["zkvm"] == "" {
 		return nil, errors.New("metadata.labels holds no zkvm label")
 	}
-	source, err := elfSource(parsed.Instance.ExtraArgs)
-	if err != nil {
+	var err error
+	if run.ELFSource, err = elfSource(run.Instance.ExtraArgs); err != nil {
 		return nil, err
 	}
-	return &runConfig{
-		Timestamp: parsed.Timestamp,
-		SuiteHash: parsed.SuiteHash,
-		Instance:  instance{ID: parsed.Instance.ID, Client: parsed.Instance.Client},
-		Metadata:  parsed.Metadata,
-		ELFSource: source,
-	}, nil
+	return run, nil
 }
 
-// elfSource is the value of the --elf argument of an instance, written either
-// as one argument or as two.
 func elfSource(args []string) (string, error) {
 	for i, arg := range args {
 		if source, ok := strings.CutPrefix(arg, "--elf="); ok {
@@ -85,7 +84,6 @@ func elfSource(args []string) (string, error) {
 	return "", errors.New("instance.extra_args holds no --elf argument")
 }
 
-// readTestNames reads the names of the tests the run measured.
 func readTestNames(runDir string) ([]string, error) {
 	data, err := os.ReadFile(filepath.Join(runDir, "result.json"))
 	if err != nil {
@@ -98,10 +96,8 @@ func readTestNames(runDir string) ([]string, error) {
 	return slices.Sorted(maps.Keys(result.Tests)), nil
 }
 
-// prepareFixtures returns the directory holding the suite's fixtures, after
-// downloading them into the benchmarkoor cache when they are not there yet.
-func prepareFixtures(ctx context.Context, runDir, suiteHash string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(runDir, "..", "..", "suites", suiteHash, "summary.json"))
+func prepareFixtures(ctx context.Context, resultsDir, suiteHash string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(resultsDir, "suites", suiteHash, "summary.json"))
 	if err != nil {
 		return "", err
 	}
@@ -128,17 +124,13 @@ func prepareFixtures(ctx context.Context, runDir, suiteHash string) (string, err
 	return prepared.BasePath, nil
 }
 
-// preparedSuite is the suite of a configuration, with the names of its tests
-// and the directory that holds their fixtures.
 type preparedSuite struct {
 	names    []string
 	fixtures string
 	hash     string
 }
 
-// prepareSuite prepares the EEST fixtures a configuration selects, in the
-// benchmarkoor cache when they need a download. It writes suites/<hash>/ under
-// the results directory from the inputs benchmarkoor run gives its executor.
+// prepareSuite writes suites/<hash>/ from the inputs that benchmarkoor run gives its executor.
 func prepareSuite(ctx context.Context, cfg *config.Config) (*preparedSuite, error) {
 	benchmark := &cfg.Runner.Benchmark
 	filter, err := executor.CompileFilter(benchmark.Tests.Filter)
@@ -167,8 +159,7 @@ func prepareSuite(ctx context.Context, cfg *config.Config) (*preparedSuite, erro
 	if len(benchmark.Tests.Metadata.Labels) > 0 {
 		info.Metadata = &benchmark.Tests.Metadata
 	}
-	// The owner stays nil, since this command writes every file as the
-	// calling user.
+	// A nil owner leaves each file to the calling user.
 	err = executor.CreateSuiteOutput(log, benchmark.ResultsDir, hash, info, prepared, nil,
 		benchmark.ResultsUpload.GetMaxPreRunUploadSize())
 	if err != nil {
@@ -181,17 +172,13 @@ func prepareSuite(ctx context.Context, cfg *config.Config) (*preparedSuite, erro
 	return &preparedSuite{names: names, fixtures: prepared.BasePath, hash: hash}, nil
 }
 
-// discardLogger returns the logger of a fixtures source and of the suite
-// output. The download reports its progress there, and this command does not
-// print it.
 func discardLogger() *logrus.Logger {
 	log := logrus.New()
 	log.SetOutput(io.Discard)
 	return log
 }
 
-// eestSourceConfig rebuilds the fixtures source a suite summary records, for
-// the remote modes the runner can prepare again on this host.
+// Only the remote modes of a fixtures source can prepare again on this host.
 func eestSourceConfig(info *executor.EESTSourceInfo) *config.EESTFixturesSource {
 	var fixturesURL []string
 	if info.FixturesURL != "" {
@@ -208,9 +195,7 @@ func eestSourceConfig(info *executor.EESTSourceInfo) *config.EESTFixturesSource 
 	}
 }
 
-// walkFixtures parses every fixture file under dir once and sends the input of
-// each pending test. One file holds several fixtures, keyed by the pytest node
-// id the test name comes from.
+// One file holds several fixtures, keyed by the pytest node id of the test name.
 func walkFixtures(ctx context.Context, dir string, pending map[string]struct{}, jobs chan<- job) error {
 	missing := maps.Clone(pending)
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
@@ -223,8 +208,7 @@ func walkFixtures(ctx context.Context, dir string, pending map[string]struct{}, 
 		}
 		fixtures, err := eest.ParseFixtureFile(data)
 		if err != nil {
-			// The directory also carries files of other shapes, such as the
-			// genesis groups of a stateful fill.
+			// The directory also holds other shapes, such as the genesis groups of a stateful fill.
 			return nil
 		}
 		for key, fixture := range fixtures {
@@ -255,12 +239,9 @@ func walkFixtures(ctx context.Context, dir string, pending map[string]struct{}, 
 	return nil
 }
 
-// errNoBlocks reports a fixture that holds no block to take an input from.
 var errNoBlocks = errors.New("fixture has no blocks")
 
-// statelessInput is the guest input of a fixture's benchmark block, which is
-// its last one. The bytes reach the zkVM as they are, since the framing is the
-// prover's own.
+// The benchmark block is the last one. Its bytes reach the zkVM as they are.
 func statelessInput(fixture *eest.Fixture) ([]byte, error) {
 	if len(fixture.Blocks) == 0 {
 		return nil, errNoBlocks

@@ -19,166 +19,87 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	"github.com/han0110/provoor/internal/cluster"
 	"github.com/han0110/provoor/internal/ereverifier"
+	"github.com/han0110/provoor/internal/prove"
 	"github.com/han0110/provoor/internal/zisk/api"
 )
 
 const (
-	// maxMessageBytes bounds one gRPC message in both directions, the cap the
-	// coordinator enforces on inline input.
-	maxMessageBytes = 128 << 20
-	// setupTimeout bounds the one-time keygen job for a guest program.
-	setupTimeout = 600 * time.Second
-	// submitRetryInterval paces submissions while the cluster is unavailable.
-	submitRetryInterval = 5 * time.Second
-	// waitHoldSeconds is the server-side hold per WaitJobResult poll.
-	waitHoldSeconds = 5
-	// restartTimeout bounds the request that ends the coordinator. The wait
-	// for its replacement is not part of it.
-	restartTimeout = 30 * time.Second
-	// registerTimeout bounds one registration RPC.
+	maxMessageBytes = 128 << 20 // the cap the coordinator enforces on inline input
+	readyBudget     = 300 * time.Second
 	registerTimeout = 60 * time.Second
-	// clusterReadyBudget bounds the wait for a cluster not yet ready to take a
-	// registration or a setup. It covers every worker reconnecting after the
-	// coordinator restart Dial asks for.
-	clusterReadyBudget = 300 * time.Second
-	// restartVerb is the line cmd/zisk-supervisor acts on.
-	restartVerb = "restart"
+	setupTimeout    = 600 * time.Second
+	restartTimeout  = 30 * time.Second
+	// The coordinator answers a terminal status at once, so the hold only spaces the phase reports.
+	waitHoldSeconds = 60
 )
 
-// errSetupNotDone reports a prove submission refused because the guest
-// program has no completed setup, recoverable by a setup.
-var errSetupNotDone = errors.New("setup not done")
+var retryDelay = 5 * time.Second
 
-// errClusterUnavailable reports a submission failure worth retrying.
-var errClusterUnavailable = errors.New("cluster unavailable")
+var (
+	errJobFailed     = errors.New("the cluster job failed")
+	errSetupMismatch = errors.New("the cluster setup does not match the guest")
+)
 
-// Client proves one registered guest program against a coordinator's client
-// API.
-type Client struct {
-	// HashID is the registered guest program's content hash.
-	HashID string
-
-	conn *grpc.ClientConn
-	api  api.ZiskCoordinatorApiClient
-	// verifierMu is held for reading across a verification, since Close
-	// frees a native handle.
-	verifierMu sync.RWMutex
-	verifier   *ereverifier.Verifier
-	programVK  []byte
+type client struct {
+	elf      []byte
+	hashID   string
+	vk       []byte
+	conn     *grpc.ClientConn
+	api      api.ZiskCoordinatorApiClient
+	verifier *ereverifier.Verifier
+	stats    sync.Map // job id to the *api.ExecutionStats of its answer
 }
 
-// Dial restarts the coordinator, registers the guest ELF, and runs the
-// program setup, checking the key the cluster derives against programVK. The
-// restart clears the guests the coordinator would otherwise replay to every
-// registering worker, so the registration and the setup wait out the cluster
-// coming back.
-func Dial(ctx context.Context, endpoint string, elf, programVK []byte) (*Client, error) {
-	if err := restartCoordinator(ctx, endpoint); err != nil {
-		return nil, err
-	}
-	c, err := newClient(endpoint, programVK)
+// The restart clears the guests that the coordinator would replay to each registering worker.
+func Dial(ctx context.Context, endpoint string, elf, vk []byte) (*prove.Prover, error) {
+	address, err := restartAddress(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.register(ctx, elf); err != nil {
-		_ = c.Close()
+	if err := askRestart(ctx, address); err != nil {
 		return nil, err
 	}
-	readyCtx, cancel := context.WithTimeout(ctx, clusterReadyBudget)
-	defer cancel()
-	for {
-		err := c.setup(ctx)
-		if err == nil {
-			return c, nil
-		}
-		// A mismatched key never becomes right, so only an unavailable
-		// cluster is waited out.
-		if !errors.Is(err, errClusterUnavailable) || cluster.Sleep(readyCtx, submitRetryInterval) != nil {
-			_ = c.Close()
-			return nil, err
-		}
-	}
+	return dial(ctx, endpoint, elf, vk)
 }
 
-// newClient connects lazily to a coordinator API endpoint such as
-// http://10.0.0.1:7000 and binds the verifier to programVK.
-func newClient(endpoint string, programVK []byte) (*Client, error) {
-	target := strings.TrimPrefix(endpoint, "http://")
-	conn, err := grpc.NewClient(target,
+func dial(ctx context.Context, endpoint string, elf, vk []byte) (*prove.Prover, error) {
+	conn, err := grpc.NewClient(strings.TrimPrefix(endpoint, "http://"),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(maxMessageBytes),
-			grpc.MaxCallSendMsgSize(maxMessageBytes),
-		),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes), grpc.MaxCallSendMsgSize(maxMessageBytes)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("dialing coordinator %s: %w", endpoint, err)
 	}
-	verifier, err := ereverifier.New(ereverifier.Zisk, programVK)
+	verifier, err := ereverifier.New(ereverifier.Zisk, vk)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("binding verifier to program vk %x: %w", programVK, err)
+		return nil, fmt.Errorf("binding a verifier to program vk %x: %w", vk, err)
 	}
-	return &Client{conn: conn, api: api.NewZiskCoordinatorApiClient(conn), verifier: verifier, programVK: programVK}, nil
-}
+	c := &client{elf: elf, vk: vk, conn: conn, api: api.NewZiskCoordinatorApiClient(conn), verifier: verifier}
 
-// WaitReady returns at once. A ZisK coordinator exposes no readiness a client
-// can trust, so Prove waits out a refused submission instead.
-func (c *Client) WaitReady(context.Context) error {
-	return nil
-}
-
-// Prove submits an input, waits for the proof, and cancels the job when the
-// context expires first.
-func (c *Client) Prove(ctx context.Context, input []byte, onPhase func(phase string)) (*cluster.ProveOutcome, error) {
-	jobID, submitWait, err := c.submitProveJob(ctx, input, onPhase)
+	readyCtx, cancel := context.WithTimeout(ctx, readyBudget)
+	defer cancel()
+	err = prove.Backoff(readyCtx, retryDelay, retryDelay, func() (bool, error) {
+		var err error
+		c.hashID, err = c.register(readyCtx)
+		return err != nil, err
+	})
+	if err == nil {
+		err = prove.Backoff(readyCtx, retryDelay, retryDelay, func() (bool, error) {
+			err := c.setup(ctx)
+			return errors.Is(err, prove.ErrRefused) || errors.Is(err, errJobFailed), err
+		})
+	}
 	if err != nil {
+		_ = c.Close()
 		return nil, err
 	}
-
-	outcome, err := c.waitProveJob(ctx, jobID, onPhase)
-	if err != nil && ctx.Err() != nil {
-		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_ = c.cancelProveJob(cancelCtx, jobID)
-		return nil, fmt.Errorf("prove job %s timed out: %w", jobID, err)
-	}
-	if err != nil {
-		return nil, err
-	}
-	outcome.SubmitWait = submitWait
-	return outcome, nil
+	return &prove.Prover{Cluster: c, Verify: c.verify}, nil
 }
 
-// Close releases the verifier and the coordinator connection. The verifier
-// is freed under the write guard, so a proof still being checked keeps its
-// handle alive until it is done with it.
-func (c *Client) Close() error {
-	c.verifierMu.Lock()
-	c.verifier.Close()
-	c.verifier = nil
-	c.verifierMu.Unlock()
-	return c.conn.Close()
-}
-
-// restartCoordinator ends the running coordinator and returns once it has
-// exited, leaving the restart policy to start its replacement. The replacement
-// is not waited for, since a published port answers whether or not the
-// container behind it is up.
-func restartCoordinator(ctx context.Context, endpoint string) error {
-	address, err := restartAddress(endpoint)
-	if err != nil {
-		return err
-	}
-	return askRestart(ctx, address)
-}
-
-// askRestart sends the verb the supervisor acts on. The supervisor writes
-// back only to refuse and holds the connection until the coordinator has
-// exited. A clean end of stream is therefore the restart landing, and any
-// other read failure leaves the coordinator's state unknown.
+// The supervisor writes back only to refuse and holds the connection until the coordinator exits,
+// so a clean end of stream is the restart landing.
 func askRestart(ctx context.Context, address string) error {
 	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
 	defer cancel()
@@ -193,7 +114,7 @@ func askRestart(ctx context.Context, address string) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	if _, err := io.WriteString(conn, restartVerb+"\n"); err != nil {
+	if _, err := io.WriteString(conn, "restart\n"); err != nil {
 		return fmt.Errorf("asking %s to restart the coordinator: %w", address, err)
 	}
 	refusal, err := bufio.NewReader(conn).ReadString('\n')
@@ -206,8 +127,6 @@ func askRestart(ctx context.Context, address string) error {
 	return nil
 }
 
-// restartAddress is the supervisor's address on the host the coordinator API
-// endpoint names, so a caller configures one endpoint rather than two.
 func restartAddress(endpoint string) (string, error) {
 	host, _, err := net.SplitHostPort(strings.TrimPrefix(endpoint, "http://"))
 	if err != nil {
@@ -216,186 +135,126 @@ func restartAddress(endpoint string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(coordinatorRestartPort)), nil
 }
 
-// register uploads the guest ELF and records its content hash, waiting out
-// the coordinator restart. Registration is idempotent and content addressed.
-func (c *Client) register(ctx context.Context, elf []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, clusterReadyBudget)
+// A second registration of a registered program changes nothing.
+func (c *client) register(ctx context.Context) (hashID string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, registerTimeout)
 	defer cancel()
-	for {
-		registerCtx, cancelRegister := context.WithTimeout(ctx, registerTimeout)
-		resp, err := c.api.RegisterGuestProgram(registerCtx, &api.RegisterGuestProgramRequest{ZiskElf: elf})
-		cancelRegister()
-		if err == nil {
-			c.HashID = resp.HashId
-			return nil
-		}
-		if cluster.Sleep(ctx, submitRetryInterval) != nil {
-			return fmt.Errorf("registering guest program: %w", err)
-		}
+	registered, err := c.api.RegisterGuestProgram(ctx, &api.RegisterGuestProgramRequest{ZiskElf: c.elf})
+	if err != nil {
+		return "", fmt.Errorf("registering the guest program: %w", err)
 	}
+	return registered.HashId, nil
 }
 
-// setup runs the cached keygen job for the registered guest program and
-// blocks until it completes. A cluster deriving another key from the ELF
-// proves a different program, so the reported key has to match the bound one.
-func (c *Client) setup(ctx context.Context) error {
+// A cluster that derives another key from the ELF proves a different program.
+func (c *client) setup(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
-
-	job := &api.JobRequestMessage{JobKind: &api.JobKind{Kind: &api.JobKind_Setup{Setup: &api.SetupRequest{
-		HashId: c.HashID,
-	}}}}
-	submitted, err := c.api.JobRequest(ctx, job)
+	job, err := c.api.JobRequest(ctx, &api.JobRequestMessage{JobKind: &api.JobKind{Kind: &api.JobKind_Setup{Setup: &api.SetupRequest{
+		HashId: c.hashID,
+	}}}})
 	if err != nil {
-		// Classified so a caller can tell a cluster that is not ready yet from
-		// a setup that never succeeds.
-		return fmt.Errorf("submitting setup job: %w", classifySubmitError(err))
+		return fmt.Errorf("submitting the setup job: %w", classifySubmitError(err))
 	}
-
-	result, err := c.waitJob(ctx, submitted.JobId, func(string) {})
+	result, err := c.waitJob(ctx, job.JobId, func(string) {})
+	if err != nil && !errors.Is(err, errJobFailed) {
+		cancelCtx, release := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer release()
+		if cancelErr := c.Cancel(cancelCtx, job.JobId); cancelErr != nil {
+			err = fmt.Errorf("%w, and cancelling it failed: %v", err, cancelErr)
+		}
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("setup job %s: %w", job.JobId, err)
 	}
-	setup, ok := result.Kind.(*api.JobKindResponse_Setup)
-	if !ok {
-		return fmt.Errorf("setup job %s answered a non-setup result", submitted.JobId)
-	}
-	if hashMode := setup.Setup.HashMode; hashMode != "" && hashMode != vadcopFinalHashFamily {
-		return fmt.Errorf("cluster hash family %q, expected %s", hashMode, vadcopFinalHashFamily)
-	}
-	if !bytes.Equal(setup.Setup.Vk, c.programVK) {
-		return fmt.Errorf("cluster reports program vk %x for guest program %s, expected %x",
-			setup.Setup.Vk, c.HashID, c.programVK)
+	setup := result.GetSetup()
+	switch {
+	case setup == nil:
+		return fmt.Errorf("setup job %s completed without a setup result", job.JobId)
+	case setup.GetHashMode() != vadcopFinalHashFamily:
+		return fmt.Errorf("%w, the cluster hash family is %q and not %s", errSetupMismatch, setup.GetHashMode(), vadcopFinalHashFamily)
+	case !bytes.Equal(setup.GetVk(), c.vk):
+		return fmt.Errorf("%w, the cluster reports program vk %x for guest program %s, expected %x", errSetupMismatch, setup.GetVk(), c.hashID, c.vk)
 	}
 	return nil
 }
 
-// submitProveJob submits one prove job, pacing retries while the cluster is
-// short of workers or recovering a missing setup, since a coordinator answers
-// a cached setup at once. It returns the admitted job's identifier and how
-// long the refused attempts took.
-func (c *Client) submitProveJob(ctx context.Context, input []byte, onPhase func(phase string)) (string, time.Duration, error) {
-	started := time.Now()
-	for {
-		// The wait runs to the attempt that lands, so the submission carrying
-		// the input stays in the caller's measurement.
-		submitWait := time.Since(started)
-		jobID, err := c.createProveJob(ctx, input)
-		if err == nil {
-			return jobID, submitWait, nil
-		}
-		switch {
-		case errors.Is(err, errSetupNotDone):
-			if err := c.setup(ctx); err != nil {
-				return "", 0, err
-			}
-		case errors.Is(err, errClusterUnavailable):
-		default:
-			return "", 0, err
-		}
-		onPhase("waiting for the cluster")
-		if cluster.Sleep(ctx, submitRetryInterval) != nil {
-			return "", 0, fmt.Errorf("prove job submission timed out: %w", err)
-		}
-	}
+func (c *client) Ready(context.Context) error {
+	return nil
 }
 
-// createProveJob submits one prove job and returns its job id without
-// waiting for completion.
-func (c *Client) createProveJob(ctx context.Context, input []byte) (string, error) {
+func (c *client) Submit(ctx context.Context, input []byte) (string, error) {
 	framed := framedStdin(input)
 	if len(framed) > maxMessageBytes {
 		return "", fmt.Errorf("framed input of %d bytes exceeds the %d byte inline cap", len(framed), maxMessageBytes)
 	}
-
-	job := &api.JobRequestMessage{JobKind: &api.JobKind{Kind: &api.JobKind_Prove{Prove: &api.ProveRequest{
-		HashId:    c.HashID,
+	job, err := c.api.JobRequest(ctx, &api.JobRequestMessage{JobKind: &api.JobKind{Kind: &api.JobKind_Prove{Prove: &api.ProveRequest{
+		HashId:    c.hashID,
 		Input:     &api.InputKind{Kind: &api.InputKind_Inline{Inline: &api.InputChunk{Data: framed}}},
 		ProofDest: api.ProofKind_PROOF_KIND_STARK_MINIMAL,
-	}}}}
-	submitted, err := c.api.JobRequest(ctx, job)
-	if err != nil {
-		return "", classifySubmitError(err)
+	}}}})
+	if err == nil {
+		return job.JobId, nil
 	}
-	return submitted.JobId, nil
+	// A restarted coordinator forgets the setup, and it can lose the registration too.
+	// A worker without the setup is named only in the message.
+	if status.Code(err) == codes.NotFound || strings.Contains(status.Convert(err).Message(), "setup not done") {
+		if _, registerErr := c.register(ctx); registerErr != nil {
+			return "", classifySubmitError(registerErr)
+		}
+		// A setup job can fail while the workers come back.
+		if setupErr := c.setup(ctx); errors.Is(setupErr, errJobFailed) {
+			return "", fmt.Errorf("%w: %w", prove.ErrRefused, setupErr)
+		} else if setupErr != nil {
+			return "", fmt.Errorf("running the setup again: %w", setupErr)
+		}
+		return "", fmt.Errorf("%w: %w", prove.ErrRefused, err)
+	}
+	return "", fmt.Errorf("submitting the prove job: %w", classifySubmitError(err))
 }
 
-// classifySubmitError maps a submission failure onto the recoverable
-// conditions the prove loop handles.
 func classifySubmitError(err error) error {
-	grpcStatus, ok := status.FromError(err)
-	if !ok {
-		return err
-	}
-	if strings.Contains(grpcStatus.Message(), "setup not done") {
-		return fmt.Errorf("%w: %s", errSetupNotDone, grpcStatus.Message())
-	}
-	if grpcStatus.Code() == codes.Unavailable || grpcStatus.Code() == codes.Internal {
-		return fmt.Errorf("%w: %s", errClusterUnavailable, grpcStatus.Message())
+	if code := status.Code(err); code == codes.Unavailable || code == codes.Internal {
+		return fmt.Errorf("%w: %w", prove.ErrRefused, err)
 	}
 	return err
 }
 
-// waitProveJob blocks until a prove job terminates and assembles the verified
-// outcome of a completed one.
-func (c *Client) waitProveJob(ctx context.Context, jobID string, onPhase func(phase string)) (*cluster.ProveOutcome, error) {
-	result, err := c.waitJob(ctx, jobID, onPhase)
+func (c *client) Wait(ctx context.Context, id string, phase func(string)) ([]byte, error) {
+	result, err := c.waitJob(ctx, id, phase)
 	if err != nil {
 		return nil, err
 	}
-	prove, ok := result.Kind.(*api.JobKindResponse_Prove)
-	if !ok {
-		return nil, fmt.Errorf("prove job %s answered a non-prove result", jobID)
+	proof := result.GetProve().GetProof()
+	if proof == nil {
+		return nil, errors.New("the job completed without a proof")
 	}
-	if prove.Prove.Proof == nil || prove.Prove.Stats == nil {
-		return nil, fmt.Errorf("prove job %s answered without proof or stats", jobID)
-	}
-	publicValues, err := c.verify(prove.Prove.Proof.Data)
-	if err != nil {
-		return nil, fmt.Errorf("prove job %s: %w", jobID, err)
-	}
-	pipeline, err := mapPipeline(prove.Prove.Stats)
-	if err != nil {
-		return nil, fmt.Errorf("prove job %s: %w", jobID, err)
-	}
-	return &cluster.ProveOutcome{
-		PublicValues:       publicValues,
-		ProofBytes:         len(prove.Prove.Proof.Data),
-		ClusterProvingTime: time.Duration(prove.Prove.Stats.DurationNanos),
-		Pipeline:           pipeline,
-	}, nil
+	c.stats.Store(id, result.GetProve().GetStats())
+	return proof.Data, nil
 }
 
-// waitJob polls a job until it terminates and returns its result, reporting
-// every observed status through onPhase.
-func (c *Client) waitJob(ctx context.Context, jobID string, onPhase func(phase string)) (*api.JobKindResponse, error) {
-	holdSeconds := uint32(waitHoldSeconds)
-	request := &api.WaitJobResultRequest{JobId: jobID, TimeoutSeconds: &holdSeconds}
+func (c *client) waitJob(ctx context.Context, id string, phase func(string)) (*api.JobKindResponse, error) {
+	hold := uint32(waitHoldSeconds)
 	for {
-		resp, err := c.api.WaitJobResult(ctx, request)
+		answer, err := c.api.WaitJobResult(ctx, &api.WaitJobResultRequest{JobId: id, TimeoutSeconds: &hold})
 		if err != nil {
-			return nil, fmt.Errorf("waiting for job %s: %w", jobID, err)
+			return nil, err
 		}
-		if resp.JobStatus == nil || resp.JobStatus.Status == nil {
-			return nil, fmt.Errorf("job %s answered without a status", jobID)
-		}
-
-		switch jobStatus := resp.JobStatus.Status.(type) {
+		switch jobStatus := answer.GetJobStatus().GetStatus().(type) {
 		case *api.JobStatus_Completed:
-			if resp.Result == nil {
-				return nil, fmt.Errorf("job %s completed without a result", jobID)
-			}
-			return resp.Result, nil
+			return answer.GetResult(), nil
 		case *api.JobStatus_Failed:
-			return nil, fmt.Errorf("job %s failed: %s", jobID, failureReason(jobStatus.Failed.Failure))
+			return nil, fmt.Errorf("%w with %s", errJobFailed, failureReason(jobStatus.Failed.GetFailure()))
 		case *api.JobStatus_Cancelled:
-			return nil, fmt.Errorf("job %s was cancelled", jobID)
+			return nil, errors.New("the job was cancelled")
 		case *api.JobStatus_Queued:
-			onPhase("queued")
+			phase("queued")
 		case *api.JobStatus_Running:
-			onPhase(runningPhase(jobStatus.Running.GetPhase()))
+			phase(runningPhase(jobStatus.Running.GetPhase()))
 		case *api.JobStatus_WaitingForInput:
-			onPhase("waiting for input")
+			phase("waiting for input")
+		default:
+			return nil, errors.New("the job answered without a status")
 		}
 	}
 }
@@ -416,57 +275,54 @@ func runningPhase(phase api.JobPhase) string {
 func failureReason(failure *api.JobFailure) string {
 	switch kind := failure.GetKind().(type) {
 	case *api.JobFailure_Timeout:
-		return fmt.Sprintf("timeout in phase %s", kind.Timeout.GetPhase())
+		return fmt.Sprintf("a timeout in phase %s", kind.Timeout.GetPhase())
 	case *api.JobFailure_Input:
-		return "input: " + kind.Input.Reason
+		return "an input error, " + kind.Input.Reason
 	case *api.JobFailure_Execution:
-		return "execution: " + kind.Execution.Reason
+		return "an execution error, " + kind.Execution.Reason
 	case *api.JobFailure_Internal:
-		return "internal error, trace " + kind.Internal.TraceId
+		return "an internal error with trace " + kind.Internal.TraceId
 	case *api.JobFailure_Cancelled:
-		return "cancelled"
+		return "a cancellation"
 	default:
-		return "unknown failure"
+		return "an unknown failure"
 	}
 }
 
-func (c *Client) cancelProveJob(ctx context.Context, jobID string) error {
-	_, err := c.api.CancelJob(ctx, &api.CancelJobRequest{JobId: jobID})
+func (c *client) Cancel(ctx context.Context, id string) error {
+	_, err := c.api.CancelJob(ctx, &api.CancelJobRequest{JobId: id})
 	return err
 }
 
-// framedStdin returns data with a little-endian u64 length prefix, padded
-// with zeros to a multiple of eight bytes, the layout the guest stdin reader
-// expects.
-func framedStdin(data []byte) []byte {
-	framed := make([]byte, (8+len(data)+7)/8*8)
-	binary.LittleEndian.PutUint64(framed, uint64(len(data)))
-	copy(framed[8:], data)
-	return framed
-}
-
-// verify checks a proof envelope against the bound verifier, holding the
-// binding for as long as the verifier is in use.
-func (c *Client) verify(envelope []byte) ([]byte, error) {
-	c.verifierMu.RLock()
-	defer c.verifierMu.RUnlock()
-
-	if c.verifier == nil {
-		return nil, errors.New("the client is closed")
+func (c *client) Telemetry(_ context.Context, id string) (prove.Telemetry, error) {
+	kept, _ := c.stats.LoadAndDelete(id)
+	stats, _ := kept.(*api.ExecutionStats)
+	if stats == nil {
+		return prove.Telemetry{}, fmt.Errorf("job %s answered without statistics", id)
 	}
-	return verifyProof(c.verifier, envelope)
+	pipeline, err := mapPipeline(stats)
+	if err != nil {
+		return prove.Telemetry{}, fmt.Errorf("mapping the timeline of job %s: %w", id, err)
+	}
+	return prove.Telemetry{ClusterTime: time.Duration(stats.GetDurationNanos()), Pipeline: pipeline}, nil
 }
 
-// verifyProof transcodes a proof envelope into the encoding ere's verifier
-// accepts and verifies it against the bound program verifying key. The
-// transcode rejects a malformed envelope on its own, so a decode failure here
-// means the transcode emitted something the verifier cannot read.
-func verifyProof(verifier *ereverifier.Verifier, envelope []byte) ([]byte, error) {
+func (c *client) Close() error {
+	c.verifier.Close()
+	return c.conn.Close()
+}
+
+func (c *client) String() string {
+	return "hash " + c.hashID
+}
+
+// The transcode rejects a malformed envelope, so a decode failure is a fault of the transcode.
+func (c *client) verify(envelope []byte) ([]byte, error) {
 	proof, err := transcodeProof(envelope)
 	if err != nil {
 		return nil, err
 	}
-	publicValues, err := verifier.Verify(proof)
+	publicValues, err := c.verifier.Verify(proof)
 	switch {
 	case errors.Is(err, ereverifier.ErrDecodeProof):
 		return nil, fmt.Errorf("decoding the transcoded proof: %w", err)
@@ -476,4 +332,12 @@ func verifyProof(verifier *ereverifier.Verifier, envelope []byte) ([]byte, error
 		return nil, fmt.Errorf("running the verifier: %w", err)
 	}
 	return publicValues, nil
+}
+
+// The guest stdin reader expects a u64 length prefix and zero padding to eight bytes.
+func framedStdin(data []byte) []byte {
+	framed := make([]byte, (8+len(data)+7)/8*8)
+	binary.LittleEndian.PutUint64(framed, uint64(len(data)))
+	copy(framed[8:], data)
+	return framed
 }

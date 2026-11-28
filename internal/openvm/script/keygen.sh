@@ -13,10 +13,11 @@ install_artifact() {
     mv "$2.partial" "$2"
 }
 
-mkdir -p /tmp/keygen "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}"
-./convert_fixtures keygen --elf "${GUEST_ELF}" --output-dir /tmp/keygen
-install_artifact /tmp/keygen/program.vmexe "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}/program.vmexe"
+keygen=$(mktemp -d)
+mkdir -p "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}"
+./convert_fixtures keygen --elf "${GUEST_ELF}" --output-dir "${keygen}"
+install_artifact "${keygen}/program.vmexe" "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}/program.vmexe"
 for pk in app_pk agg_stark_pk; do
-    [ -e "${ARTIFACTS_DIR}/${pk}" ] || install_artifact "/tmp/keygen/${pk}" "${ARTIFACTS_DIR}/${pk}"
+    [ -e "${ARTIFACTS_DIR}/${pk}" ] || install_artifact "${keygen}/${pk}" "${ARTIFACTS_DIR}/${pk}"
 done
-install_artifact /tmp/keygen/baseline.bin "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}/baseline.bin"
+install_artifact "${keygen}/baseline.bin" "${ARTIFACTS_DIR}/programs/${PROGRAM_NAME}/${PROGRAM_VERSION}/baseline.bin"

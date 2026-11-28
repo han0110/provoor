@@ -1,0 +1,16 @@
+Prints the logs of the deployed cluster containers
+
+Usage:
+  provoor logs [flags]
+  provoor logs [command]
+
+Available Commands:
+  dump        Writes the journal of the coordinator and every worker for a run's time window into the run directory
+
+Flags:
+      --config string   cluster configuration file, by default the local daemon
+  -f, --follow          keep streaming until interrupted
+  -h, --help            help for logs
+  -t, --timestamps      print the timestamp of every line
+
+Use "provoor logs [command] --help" for more information about a command.

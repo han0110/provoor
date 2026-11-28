@@ -1,7 +1,4 @@
-// Package estimate estimates what proving every test of a benchmark run, or of
-// each instance of a benchmarkoor configuration, costs. It executes the guest
-// program on each test's input in an ere-server. A profile also records what
-// each guest call stack costs, in one pprof profile per test.
+// Package estimate measures the proving cost of each test of a benchmark run in an ere-server.
 package estimate
 
 import (
@@ -20,120 +17,45 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/ethpandaops/benchmarkoor/pkg/config"
 	"github.com/ethpandaops/benchmarkoor/pkg/executor"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/han0110/provoor/internal/cluster"
+	"github.com/han0110/provoor/internal/deploy"
+	"github.com/han0110/provoor/internal/docker"
 	"github.com/han0110/provoor/internal/ereserver"
 )
 
-const (
-	// artifactName is the estimation artifact of one estimate.
-	artifactName = "result.estimate.json"
-	// estimatesDir holds one directory per estimate, beside the runs and the
-	// suites of a results directory.
-	estimatesDir = "estimates"
-	// progressInterval is how many estimations pass between two saves of the
-	// artifact, so an interrupted command resumes near where it stopped.
-	progressInterval = 50
-)
+const progressInterval = 50
 
-// ereServerTags maps the zkvm and zkvm_version labels of an instance to the tag
-// of the ere-server image that estimates the cost of its guest program.
-var ereServerTags = map[string]map[string]string{
-	"openvm": {"v2.1.0-preview": "0.19.4"},
-	"zisk": {
-		"v1.2.0-alpha": "0.18.0",
-		// 77e2aae is an ere revision with no release.
-		"v1.3.0-alpha": "77e2aae",
-		"v1.3.1-alpha": "0.19.2",
-		"v1.3.2-alpha": "0.19.4",
-		"v1.4.0-alpha": "0.20.2",
-	},
-}
+var dial = docker.Dial
 
-// profileEreServerTags maps the labels as ereServerTags does, to the tag of the
-// ere-server image that profiles the guest program. ere v0.19.1 is the first
-// release with the Profile RPC, so a zkVM version that only earlier releases
-// support has no tag.
-var profileEreServerTags = map[string]map[string]string{
-	"openvm": {"v2.1.0-preview": "0.19.4"},
-	"zisk": {
-		"v1.3.1-alpha": "0.19.2",
-		"v1.3.2-alpha": "0.19.4",
-		"v1.4.0-alpha": "0.20.2",
-	},
-}
-
-// kind is what sets a command of the package apart. A profile is an estimate
-// whose tests also keep the pprof profile of their execution, which holds the
-// cost per guest call stack.
-type kind struct {
-	// name is the command, which also prefixes the output lines.
-	name string
-	// gerund, past, and records are the words of the output lines and the
-	// errors, such as estimating, estimated, and estimations.
-	gerund, past, records string
-	// dir holds one directory per estimate, beside the runs and the suites of
-	// a results directory. It is also the plural of name.
-	dir string
-	// artifactName is the artifact in the directory of an estimate.
-	artifactName string
-	// tags maps the zkvm and zkvm_version labels of an instance to the tag of
-	// the ere-server image.
-	tags map[string]map[string]string
-	// testFile is the file of each test record in the directory of its test,
-	// or empty when the records have no file.
-	testFile string
-	// measure executes the guest program on the input of one test. It returns
-	// the record of the test and the content of its test file.
-	measure func(ctx context.Context, client *ereserver.Client, stdin []byte) (*ereserver.CostEstimation, []byte, error)
+type Kind struct {
+	Name    string
+	profile bool
 }
 
 var (
-	estimateKind = &kind{
-		name: "estimate", gerund: "estimating", past: "estimated", records: "estimations",
-		dir: estimatesDir, artifactName: artifactName, tags: ereServerTags, measure: estimateTest,
-	}
-	profileKind = &kind{
-		name: "profile", gerund: "profiling", past: "profiled", records: "profiled tests",
-		dir: "profiles", artifactName: "result.profile.json", tags: profileEreServerTags,
-		testFile: "profile.pb.gz", measure: profileTest,
-	}
+	Estimate = Kind{Name: "estimate"}
+	Profile  = Kind{Name: "profile", profile: true}
 )
 
-// estimateTest measures one test of an estimate, which has no test file.
-func estimateTest(ctx context.Context, client *ereserver.Client, stdin []byte) (*ereserver.CostEstimation, []byte, error) {
-	cost, err := client.ExecuteEstimatedCost(ctx, stdin)
-	return cost, nil, err
+func (k Kind) dir(resultsDir, id string) string {
+	return filepath.Join(resultsDir, k.Name+"s", id)
 }
 
-// profileTest measures one test of a profile. Its test file is the gzipped
-// pprof profile, which go tool pprof reads.
-func profileTest(ctx context.Context, client *ereserver.Client, stdin []byte) (*ereserver.CostEstimation, []byte, error) {
-	profiled, err := client.Profile(ctx, stdin)
-	if err != nil {
-		return nil, nil, err
-	}
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	// A bytes.Buffer takes every write, so the compression cannot fail.
-	_, _ = writer.Write(profiled.Pprof)
-	_ = writer.Close()
-	// The record is a copy, so it holds no reference to the pprof profile.
-	cost := profiled.CostEstimation
-	return &cost, compressed.Bytes(), nil
+func (k Kind) artifactPath(resultsDir, id string) string {
+	return filepath.Join(k.dir(resultsDir, id), "result."+k.Name+".json")
 }
 
-// artifact holds the estimations of one estimate, keyed by test name. The
-// header ahead of zkvm comes from the config.json of a run or from an instance
-// of a benchmarkoor configuration. It never holds extra_args, since they carry
-// rig addresses. image_sha256 is the image digest of the latest ere-server, and
-// command is the provoor command of the latest invocation.
+// pprofPath is in the directory that benchmarkoor gives the results of the test.
+func (k Kind) pprofPath(resultsDir, id, test string) string {
+	return filepath.Join(k.dir(resultsDir, id), sanitizeResultPath(test), "profile.pb.gz")
+}
+
+// artifact never holds extra_args, since they carry rig addresses.
 type artifact struct {
 	Timestamp   int64                                `json:"timestamp"`
 	SuiteHash   string                               `json:"suite_hash"`
@@ -149,107 +71,65 @@ type artifact struct {
 	Failures    map[string]string                    `json:"failures,omitempty"`
 }
 
-// instance is the benchmarkoor instance with the guest program of an estimate.
 type instance struct {
 	ID     string `json:"id"`
 	Client string `json:"client"`
 }
 
-// job is one test's input, on its way to a worker.
 type job struct {
 	name  string
 	stdin []byte
 }
 
-// outcome is what one test cost, or the guest failure that leaves it without
-// a cost.
 type outcome struct {
 	name  string
 	cost  *ereserver.CostEstimation
 	guest *ereserver.GuestError
 }
 
-// Run estimates the cost of every test that is not estimated yet and writes
-// the result to estimates/<id>/ of the results directory. A directory target
-// is a run directory, whose estimate takes the id of the run. Any other target
-// is a benchmarkoor configuration, and each of its instances continues its
-// latest estimate or starts a new one. An ereTag replaces the tag of
-// ereServerTags for every instance, and an elfURL replaces the ELF source of a
-// run directory.
-func Run(ctx context.Context, target, ereTag, elfURL string, concurrency int, output io.Writer) error {
-	return estimateKind.run(ctx, target, ereTag, elfURL, concurrency, output)
-}
-
-// Profile profiles every test as Run estimates it, with the tags of
-// profileEreServerTags, and writes the result to profiles/<id>/ of the
-// results directory. That directory also holds the gzipped pprof profile of
-// each profiled test in <test>/profile.pb.gz. The result also goes to
-// estimates/<id>/, unless that directory holds the estimations of another
-// image, ELF, or suite.
-func Profile(ctx context.Context, target, ereTag, elfURL string, concurrency int, output io.Writer) error {
-	return profileKind.run(ctx, target, ereTag, elfURL, concurrency, output)
-}
-
-// run measures the tests of the target, as Run describes for an estimate.
-func (k *kind) run(ctx context.Context, target, ereTag, elfURL string, concurrency int, output io.Writer) error {
+func (k Kind) Run(ctx context.Context, target, ereTag, elfURL string, concurrency int, output io.Writer) error {
 	info, err := os.Stat(target)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		return k.estimateRun(ctx, target, ereTag, elfURL, concurrency, output)
+	if !info.IsDir() {
+		if elfURL != "" {
+			return errors.New("--elf applies only to a run directory, since a configuration names the ELF of each instance")
+		}
+		return k.runInstances(ctx, target, ereTag, concurrency, output)
 	}
-	if elfURL != "" {
-		return errors.New("--elf applies only to a run directory, since a configuration names the ELF of each instance")
-	}
-	return k.estimateConfig(ctx, target, ereTag, concurrency, output)
-}
-
-// estimateRun estimates the tests of a run. The header of the estimate comes
-// from the config.json of the run on every invocation.
-func (k *kind) estimateRun(ctx context.Context, runDir, ereTag, elfURL string, concurrency int, output io.Writer) error {
-	runDir, err := filepath.Abs(runDir)
+	run, err := readRunConfig(target)
 	if err != nil {
 		return err
 	}
-	run, err := readRunConfig(runDir)
+	names, err := readTestNames(run.dir)
 	if err != nil {
 		return err
 	}
-	names, err := readTestNames(runDir)
-	if err != nil {
-		return err
-	}
-	// The results directory is the parent of runs/.
-	resultsDir, id := filepath.Dir(filepath.Dir(runDir)), filepath.Base(runDir)
+	resultsDir, id := run.resultsDir(), run.id()
 	path := k.artifactPath(resultsDir, id)
 	result, err := readArtifact(path)
 	if err != nil {
 		return err
 	}
-	source := cmp.Or(elfURL, run.ELFSource)
-	tag, elf, elfSHA256, err := k.resolveGuest(ctx, run.Metadata.Labels, ereTag, source)
+	started, elf, err := k.newArtifact(ctx, run.Metadata.Labels, ereTag, cmp.Or(elfURL, run.ELFSource), run.dir)
 	if err != nil {
 		return err
 	}
-	image := ereserver.Image(run.Metadata.Labels["zkvm"], tag)
-	if err := k.checkResumable(path, result, image, elfSHA256); err != nil {
-		return err
+	if len(result.Tests)+len(result.Failures) > 0 && (result.Image != started.Image || result.ELFSHA256 != started.ELFSHA256) {
+		return fmt.Errorf("%s holds records of image %s and elf %s, not of image %s and elf %s, so remove it to %s again",
+			path, result.Image, result.ELFSHA256, started.Image, started.ELFSHA256, k.Name)
 	}
-	result.Timestamp, result.SuiteHash = run.Timestamp, run.SuiteHash
-	result.Instance, result.Metadata = run.Instance, run.Metadata
-	result.Zkvm, result.Image = run.Metadata.Labels["zkvm"], image
-	result.ELFURL, result.ELFSHA256 = relativeToWorkingDir(source), elfSHA256
-	result.Command = append(k.invocation(runDir, tag), "--elf", result.ELFURL)
-	return k.complete(ctx, resultsDir, id, result, names, elf, func() (string, error) {
-		return prepareFixtures(ctx, runDir, run.SuiteHash)
-	}, concurrency, output)
+	started.Timestamp, started.SuiteHash, started.Instance, started.Metadata = run.Timestamp, run.SuiteHash, run.Instance.instance, run.Metadata
+	started.Command = append(started.Command, "--elf", started.ELFURL)
+	started.ImageSHA256, started.Tests, started.Failures = result.ImageSHA256, result.Tests, result.Failures
+	p := &progress{Kind: k, resultsDir: resultsDir, id: id, result: started, out: deploy.NewOutput(output)}
+	return p.complete(ctx, names, elf, func() (string, error) {
+		return prepareFixtures(ctx, resultsDir, run.SuiteHash)
+	}, concurrency)
 }
 
-// estimateConfig estimates the tests of every instance of a benchmarkoor
-// configuration, one after another, under the results directory of the
-// configuration.
-func (k *kind) estimateConfig(ctx context.Context, path, ereTag string, concurrency int, output io.Writer) error {
+func (k Kind) runInstances(ctx context.Context, path, ereTag string, concurrency int, output io.Writer) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
@@ -257,62 +137,68 @@ func (k *kind) estimateConfig(ctx context.Context, path, ereTag string, concurre
 	if cfg.Runner.Benchmark.Tests.Source.EESTFixtures == nil {
 		return errors.New("runner.benchmark.tests.source.eest_fixtures is not set, and only EEST fixtures carry stateless inputs")
 	}
-	// Every instance maps to its image and reads its ELF before the fixture
-	// work, so a typo fails in seconds.
-	estimates := make([]*artifact, len(cfg.Runner.Instances))
+	// Each instance resolves its image and ELF before the fixture work, so a typo fails fast.
+	started := make([]*artifact, len(cfg.Runner.Instances))
 	elfs := make([][]byte, len(cfg.Runner.Instances))
 	for i := range cfg.Runner.Instances {
 		clientInstance := &cfg.Runner.Instances[i]
-		if estimates[i], elfs[i], err = k.newEstimate(ctx, path, ereTag, cfg, clientInstance); err != nil {
+		source, err := elfSource(clientInstance.ExtraArgs)
+		if err == nil {
+			started[i], elfs[i], err = k.newArtifact(ctx, cfg.GetMetadataLabels(clientInstance), ereTag, source, path)
+		}
+		if err != nil {
 			return fmt.Errorf("instance %s: %w", clientInstance.ID, err)
 		}
+		started[i].Instance = instance{ID: clientInstance.ID, Client: clientInstance.Client}
 	}
 	suite, err := prepareSuite(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	resultsDir := cfg.Runner.Benchmark.ResultsDir
-	for i, started := range estimates {
-		started.SuiteHash = suite.hash
-		id, result, err := k.continuation(resultsDir, started)
+	for i, s := range started {
+		s.SuiteHash = suite.hash
+		id, result, err := k.continuation(resultsDir, s)
 		if err != nil {
 			return err
 		}
 		if result == nil {
-			started.Timestamp = time.Now().Unix()
-			id, result = newEstimateID(started.Timestamp, started.Instance.ID), started
+			var random [4]byte
+			_, _ = rand.Read(random[:])
+			s.Timestamp = time.Now().Unix()
+			id, result = fmt.Sprintf("%d_%s_%s", s.Timestamp, hex.EncodeToString(random[:]), s.Instance.ID), s
 		}
-		fmt.Fprintf(output, "%s: %s\n", k.name, id)
-		result.Command = started.Command
-		err = k.complete(ctx, resultsDir, id, result, suite.names, elfs[i], func() (string, error) {
-			return suite.fixtures, nil
-		}, concurrency, output)
-		if err != nil {
+		fmt.Fprintf(output, "%s: %s\n", k.Name, id)
+		result.Command = s.Command
+		p := &progress{Kind: k, resultsDir: resultsDir, id: id, result: result, out: deploy.NewOutput(output)}
+		if err := p.complete(ctx, suite.names, elfs[i], func() (string, error) { return suite.fixtures, nil }, concurrency); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// newEstimate maps the labels of a configuration instance to its image and
-// reads the guest ELF of its extra_args. It returns the artifact that a new
-// estimate of the instance starts from, and the ELF.
-func (k *kind) newEstimate(ctx context.Context, path, ereTag string, cfg *config.Config, clientInstance *config.ClientInstance) (*artifact, []byte, error) {
-	labels := cfg.GetMetadataLabels(clientInstance)
-	source, err := elfSource(clientInstance.ExtraArgs)
-	if err != nil {
-		return nil, nil, err
+func (k Kind) newArtifact(ctx context.Context, labels map[string]string, ereTag, source, target string) (*artifact, []byte, error) {
+	zkvm := labels["zkvm"]
+	if zkvm == "" {
+		return nil, nil, errors.New("metadata.labels holds no zkvm label")
 	}
-	tag, elf, elfSHA256, err := k.resolveGuest(ctx, labels, ereTag, source)
+	tag := ereTag
+	if tag == "" {
+		var err error
+		if tag, err = ereserver.Tag(zkvm, labels["zkvm_version"], k.profile); err != nil {
+			return nil, nil, fmt.Errorf("%w, so pass --ere-tag to select one", err)
+		}
+	}
+	elf, elfSHA256, err := resolveELF(ctx, source)
 	if err != nil {
 		return nil, nil, err
 	}
 	return &artifact{
-		Instance:  instance{ID: clientInstance.ID, Client: clientInstance.Client},
 		Metadata:  config.MetadataConfig{Labels: labels},
-		Zkvm:      labels["zkvm"],
-		Image:     ereserver.Image(labels["zkvm"], tag),
-		Command:   k.invocation(path, tag),
+		Zkvm:      zkvm,
+		Image:     ereserver.Image(zkvm, tag),
+		Command:   []string{"provoor", k.Name, filepath.Clean(relativeToWorkingDir(target)), "--ere-tag", tag},
 		ELFURL:    relativeToWorkingDir(source),
 		ELFSHA256: elfSHA256,
 		Tests:     map[string]*ereserver.CostEstimation{},
@@ -320,195 +206,8 @@ func (k *kind) newEstimate(ctx context.Context, path, ereTag string, cfg *config
 	}, elf, nil
 }
 
-// Link renames the estimate in estimateDir to the id of the run in runDir, so
-// the UI links them. The estimate must sit in estimates/ beside runs/, and it
-// must hold estimations of the suite and the guest ELF of the run.
-func Link(ctx context.Context, runDir, estimateDir string, output io.Writer) error {
-	return estimateKind.link(ctx, runDir, estimateDir, output)
-}
-
-// LinkProfile renames the profile in profileDir to the id of the run in
-// runDir, as Link renames an estimate. The profile must sit in profiles/
-// beside runs/. It also renames the estimate that the profile wrote at its old
-// id, unless the run has an estimate already.
-func LinkProfile(ctx context.Context, runDir, profileDir string, output io.Writer) error {
-	return profileKind.link(ctx, runDir, profileDir, output)
-}
-
-// link renames the estimate in estimateDir to the id of the run in runDir, as
-// Link describes for an estimate.
-func (k *kind) link(ctx context.Context, runDir, estimateDir string, output io.Writer) error {
-	runDir, err := filepath.Abs(runDir)
-	if err != nil {
-		return err
-	}
-	estimateDir, err = filepath.Abs(estimateDir)
-	if err != nil {
-		return err
-	}
-	run, err := readRunConfig(runDir)
-	if err != nil {
-		return err
-	}
-	// readArtifact gives an empty artifact for a missing file.
-	path := filepath.Join(estimateDir, k.artifactName)
-	if _, err := os.Stat(path); err != nil {
-		return err
-	}
-	result, err := readArtifact(path)
-	if err != nil {
-		return err
-	}
-	resultsDir, id := filepath.Dir(filepath.Dir(runDir)), filepath.Base(runDir)
-	estimates := filepath.Join(resultsDir, k.dir)
-	if filepath.Dir(estimateDir) != estimates {
-		return fmt.Errorf("%s is not in %s of the run", estimateDir, estimates)
-	}
-	if filepath.Base(estimateDir) == id {
-		fmt.Fprintf(output, "%s: %s already links to the run\n", k.name, id)
-		return nil
-	}
-	destination := filepath.Join(estimates, id)
-	if _, err := os.Stat(destination); err == nil {
-		return fmt.Errorf("%s exists already", destination)
-	}
-	if result.SuiteHash != run.SuiteHash {
-		return fmt.Errorf("%s holds %s of suite %s, not of suite %s of the run", estimateDir, k.records, result.SuiteHash, run.SuiteHash)
-	}
-	_, elfSHA256, err := resolveELF(ctx, run.ELFSource)
-	if err != nil {
-		return err
-	}
-	if result.ELFSHA256 != elfSHA256 {
-		return fmt.Errorf("%s holds %s of elf %s, not of elf %s of the run", estimateDir, k.records, result.ELFSHA256, elfSHA256)
-	}
-	if err := os.Rename(estimateDir, destination); err != nil {
-		return err
-	}
-	linkedMirror, err := k.linkMirror(resultsDir, filepath.Base(estimateDir), id, result, output)
-	if err != nil {
-		return err
-	}
-	// The rename changes a directory name that the index holds. Only the
-	// estimates have an index.
-	if _, err := os.Stat(filepath.Join(resultsDir, estimatesDir, "index.json")); err == nil && (k == estimateKind || linkedMirror) {
-		index, err := executor.GenerateEstimateIndex(resultsDir)
-		if err != nil {
-			return err
-		}
-		if err := executor.WriteEstimateIndex(resultsDir, index, nil); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintf(output, "%s: linked %s to run %s\n", k.name, filepath.Base(estimateDir), id)
-	return nil
-}
-
-// runStatus is how far the estimate of a run is. Supported tells whether the
-// tags of the kind map the zkvm labels of the run to an image. Tests counts the
-// tests of the run, Failures the recorded guest failures among them, and
-// Pending the tests with neither a cost nor a failure. MissingFiles counts the
-// tests with a cost but no test file, which a rerun does not measure again.
-type runStatus struct {
-	Supported    bool `json:"supported"`
-	Tests        int  `json:"tests"`
-	Failures     int  `json:"failures"`
-	Pending      int  `json:"pending"`
-	MissingFiles int  `json:"missing_files"`
-}
-
-// Status writes the status of the estimate of the run in runDir as one JSON
-// line. A run is complete when it is supported and has no pending test and
-// no missing file.
-func Status(runDir string, output io.Writer) error {
-	return estimateKind.status(runDir, output)
-}
-
-// ProfileStatus writes the status of the profile of the run in runDir, as
-// Status does for an estimate.
-func ProfileStatus(runDir string, output io.Writer) error {
-	return profileKind.status(runDir, output)
-}
-
-// status writes the status of the estimate of the run in runDir, as Status
-// describes for an estimate.
-func (k *kind) status(runDir string, output io.Writer) error {
-	runDir, err := filepath.Abs(runDir)
-	if err != nil {
-		return err
-	}
-	run, err := readRunConfig(runDir)
-	if err != nil {
-		return err
-	}
-	names, err := readTestNames(runDir)
-	if err != nil {
-		return err
-	}
-	resultsDir, id := filepath.Dir(filepath.Dir(runDir)), filepath.Base(runDir)
-	result, err := readArtifact(k.artifactPath(resultsDir, id))
-	if err != nil {
-		return err
-	}
-	labels := run.Metadata.Labels
-	_, supported := k.tags[labels["zkvm"]][labels["zkvm_version"]]
-	status := runStatus{Supported: supported, Tests: len(names), Pending: len(pendingTests(names, result))}
-	for _, name := range names {
-		if _, failed := result.Failures[name]; failed {
-			status.Failures++
-		}
-		if _, measured := result.Tests[name]; !measured || k.testFile == "" {
-			continue
-		}
-		if _, err := os.Stat(k.testFilePath(filepath.Join(resultsDir, k.dir, id), name)); errors.Is(err, fs.ErrNotExist) {
-			status.MissingFiles++
-		} else if err != nil {
-			return err
-		}
-	}
-	return json.NewEncoder(output).Encode(status)
-}
-
-// linkMirror renames the mirror of a profile at oldID to the id of the run, and
-// reports whether it renamed it. Only an estimate with the image, ELF, and
-// suite of the profile is its mirror. It does nothing for an estimate. An
-// estimate at the id of the run stays, beside the mirror.
-func (k *kind) linkMirror(resultsDir, oldID, id string, profiled *artifact, output io.Writer) (bool, error) {
-	if k != profileKind {
-		return false, nil
-	}
-	// readArtifact gives an empty artifact for a missing file, and its empty
-	// ELF digest matches no profile of a run.
-	mirror, err := readArtifact(estimateKind.artifactPath(resultsDir, oldID))
-	if err != nil || !sameEstimation(mirror, profiled) {
-		return false, err
-	}
-	source, destination := filepath.Join(resultsDir, estimatesDir, oldID), filepath.Join(resultsDir, estimatesDir, id)
-	if _, err := os.Stat(destination); err == nil {
-		fmt.Fprintf(output, "%s: keeps %s, since %s exists already\n", k.name, filepath.Join(estimatesDir, oldID), filepath.Join(estimatesDir, id))
-		return false, nil
-	}
-	err = os.Rename(source, destination)
-	return err == nil, err
-}
-
-// resolveGuest returns the ere-server image tag, and the guest ELF with its
-// SHA-256 digest.
-func (k *kind) resolveGuest(ctx context.Context, labels map[string]string, ereTag, source string) (tag string, elf []byte, elfSHA256 string, err error) {
-	tag, err = k.ereServerTag(labels["zkvm"], labels["zkvm_version"], ereTag)
-	if err != nil {
-		return "", nil, "", err
-	}
-	elf, elfSHA256, err = resolveELF(ctx, source)
-	if err != nil {
-		return "", nil, "", err
-	}
-	return tag, elf, elfSHA256, nil
-}
-
-// resolveELF returns the guest ELF of the source with its SHA-256 digest.
 func resolveELF(ctx context.Context, source string) (elf []byte, elfSHA256 string, err error) {
-	elf, err = cluster.ResolveSource(ctx, source)
+	elf, err = deploy.ResolveSource(ctx, source)
 	if err != nil {
 		return nil, "", err
 	}
@@ -516,55 +215,7 @@ func resolveELF(ctx context.Context, source string) (elf []byte, elfSHA256 strin
 	return elf, hex.EncodeToString(digest[:]), nil
 }
 
-// ereServerTag returns ereTag when it is set, and otherwise the ere-server image
-// tag that the tags of the kind map the zkvm and zkvm_version labels to. The
-// zkvm label names the image, so both cases require it.
-func (k *kind) ereServerTag(zkvm, zkvmVersion, ereTag string) (string, error) {
-	if zkvm == "" {
-		return "", errors.New("metadata.labels holds no zkvm label")
-	}
-	if ereTag != "" {
-		return ereTag, nil
-	}
-	tag, ok := k.tags[zkvm][zkvmVersion]
-	if !ok {
-		return "", fmt.Errorf("no ere-server image is mapped to zkvm %q version %q, so pass --ere-tag to select one", zkvm, zkvmVersion)
-	}
-	return tag, nil
-}
-
-// continuation returns the latest estimate with the instance, image, ELF, and
-// suite of the started artifact, the estimate of a run included. The artifact
-// is nil when no estimate matches.
-func (k *kind) continuation(resultsDir string, started *artifact) (string, *artifact, error) {
-	var id string
-	var latest *artifact
-	err := k.scanEstimates(resultsDir, func(otherID string, other *artifact) {
-		if other.Instance.ID == started.Instance.ID && sameEstimation(other, started) &&
-			(latest == nil || other.Timestamp > latest.Timestamp) {
-			id, latest = otherID, other
-		}
-	})
-	return id, latest, err
-}
-
-// newEstimateID returns an id in the run id format, from the start time of the
-// estimate and 4 random bytes.
-func newEstimateID(timestamp int64, instanceID string) string {
-	var random [4]byte
-	_, _ = rand.Read(random[:])
-	return fmt.Sprintf("%d_%s_%s", timestamp, hex.EncodeToString(random[:]), instanceID)
-}
-
-// invocation is the provoor command that estimates the target with the
-// ere-server image tag.
-func (k *kind) invocation(target, tag string) []string {
-	return []string{"provoor", k.name, filepath.Clean(relativeToWorkingDir(target)), "--ere-tag", tag}
-}
-
-// relativeToWorkingDir returns an absolute path relative to the working
-// directory, so the published artifact holds no home path. Any other value,
-// such as a URL, stays as it is.
+// The published artifact holds no home path.
 func relativeToWorkingDir(path string) string {
 	if workingDir, err := os.Getwd(); err == nil && filepath.IsAbs(path) {
 		if relative, err := filepath.Rel(workingDir, path); err == nil {
@@ -574,43 +225,52 @@ func relativeToWorkingDir(path string) string {
 	return path
 }
 
-// complete copies the estimations of earlier estimates into the artifact of
-// the estimate id. Then it estimates every test that stays pending with an
-// ere-server of the image on the guest ELF. prepare returns the fixtures
-// directory, and it runs only when a test is pending. The test files of the
-// copied estimations land right before the first save of the artifact, so a
-// failure of an earlier step leaves none.
-func (k *kind) complete(ctx context.Context, resultsDir, id string, result *artifact, names []string, elf []byte,
-	prepare func() (string, error), concurrency int, output io.Writer,
-) error {
-	// A test file must stay in the directory of the estimate.
-	if k.testFile != "" {
+func (k Kind) continuation(resultsDir string, started *artifact) (string, *artifact, error) {
+	var id string
+	var latest *artifact
+	err := k.scan(resultsDir, func(otherID string, other *artifact) {
+		if other.Instance.ID == started.Instance.ID && sameEstimation(other, started) &&
+			(latest == nil || other.Timestamp > latest.Timestamp) {
+			id, latest = otherID, other
+		}
+	})
+	return id, latest, err
+}
+
+// The mirror is the estimate that a profile also writes at its id.
+type progress struct {
+	Kind
+	resultsDir, id string
+	result, mirror *artifact
+	out            *deploy.Output
+}
+
+// prepare returns the fixtures directory and runs only when a test is pending.
+func (p *progress) complete(ctx context.Context, names []string, elf []byte, prepare func() (string, error), concurrency int) error {
+	if p.profile {
 		for _, name := range names {
 			if !filepath.IsLocal(sanitizeResultPath(name)) {
 				return fmt.Errorf("test name %q is not a local path", name)
 			}
 		}
 	}
-	mirror, err := k.readMirror(resultsDir, id, result, output)
+	var err error
+	if p.mirror, err = p.readMirror(); err != nil {
+		return err
+	}
+	sources, err := p.reuse(names)
 	if err != nil {
 		return err
 	}
-	reused, sources, err := k.reuseEstimates(resultsDir, id, names, result)
-	if err != nil {
-		return err
-	}
-	if reused > 0 {
-		fmt.Fprintf(output, "%s: reused %d %s of earlier %s\n", k.name, reused, k.records, k.dir)
-	}
-	pending := pendingTests(names, result)
+	pending := pendingTests(names, p.result)
 	if len(pending) == 0 {
-		if err := k.linkTestFiles(resultsDir, id, sources); err != nil {
+		if err := p.linkPprofs(sources); err != nil {
 			return err
 		}
-		if err := k.save(resultsDir, id, result, mirror); err != nil {
+		if err := p.save(); err != nil {
 			return err
 		}
-		fmt.Fprintf(output, "%s: nothing to do\n", k.name)
+		p.out.Printf("%s: nothing to do", p.Name)
 		return nil
 	}
 
@@ -618,42 +278,31 @@ func (k *kind) complete(ctx context.Context, resultsDir, id string, result *arti
 	if err != nil {
 		return err
 	}
-	hosts, err := cluster.DialHosts(ctx, []string{""})
+	host, err := dial(ctx, "")
 	if err != nil {
 		return err
 	}
-	defer hosts.Close()
-	out := cluster.NewOutput(output)
-	if err := hosts.Pull(ctx, result.Image, out); err != nil {
-		return err
-	}
-	server, err := ereserver.Start(ctx, hosts.Client(""), result.Image, elf, out)
+	defer func() { _ = host.Close() }()
+	p.out.Printf("[local] starting %s", p.result.Image)
+	server, err := ereserver.Start(ctx, host, p.result.Image, elf, p.out)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err := server.Close(ctx); err != nil {
-			out.Printf("removing %s: %v", server.Name(), err)
+		if err := server.Close(); err != nil {
+			p.out.Printf("removing %s: %v", server.Name, err)
 		}
 	}()
-	result.ImageSHA256 = server.ImageSHA256
-	if err := k.linkTestFiles(resultsDir, id, sources); err != nil {
+	p.result.ImageSHA256 = server.ImageSHA256
+	if err := p.linkPprofs(sources); err != nil {
 		return err
 	}
-
-	out.Printf("%s %d tests with %s", k.gerund, len(pending), result.Image)
-	return k.estimateAll(ctx, &server.Client, fixtures, pending, concurrency, resultsDir, id, result, mirror, out)
+	p.out.Printf("measuring %d tests with %s", len(pending), p.result.Image)
+	return p.measureAll(ctx, &server.Client, fixtures, pending, concurrency)
 }
 
-// estimateAll estimates every pending test against one server and saves the
-// artifact as it goes. A guest failure is recorded and the estimation
-// continues, while every other failure ends it.
-func (k *kind) estimateAll(ctx context.Context, client *ereserver.Client, fixtures string, pending map[string]struct{},
-	concurrency int, resultsDir, id string, result, mirror *artifact, output *cluster.Output,
-) error {
-	total := len(pending)
-	jobs := make(chan job)
-	outcomes := make(chan outcome)
+func (p *progress) measureAll(ctx context.Context, client *ereserver.Client, fixtures string, pending map[string]struct{}, concurrency int) error {
+	jobs, outcomes := make(chan job), make(chan outcome)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	group, ctx := errgroup.WithContext(ctx)
@@ -661,154 +310,138 @@ func (k *kind) estimateAll(ctx context.Context, client *ereserver.Client, fixtur
 		defer close(jobs)
 		return walkFixtures(ctx, fixtures, pending, jobs)
 	})
-	var workers sync.WaitGroup
-	workers.Add(concurrency)
 	for range concurrency {
 		group.Go(func() error {
-			defer workers.Done()
 			for input := range jobs {
-				cost, content, err := k.measure(ctx, client, input.stdin)
+				cost, err := p.measure(ctx, client, input)
 				var guest *ereserver.GuestError
 				if err != nil && !errors.As(err, &guest) {
-					return fmt.Errorf("%s %s: %w", k.gerund, input.name, err)
-				}
-				// The test file lands before the record that names it.
-				if content != nil {
-					if err := writeFile(k.testFilePath(filepath.Join(resultsDir, k.dir, id), input.name), content); err != nil {
-						return err
-					}
+					return fmt.Errorf("%s %s: %w", p.Name, input.name, err)
 				}
 				outcomes <- outcome{name: input.name, cost: cost, guest: guest}
 			}
 			return nil
 		})
 	}
+	var err error
 	go func() {
-		workers.Wait()
+		err = group.Wait()
 		close(outcomes)
 	}()
 
 	// The loop drains every outcome, so a worker never blocks on its send.
-	estimated, failed := 0, 0
+	measured, failed := 0, 0
 	var saveErr error
 	for done := range outcomes {
-		record(result, done)
-		estimated++
+		measured++
 		if done.guest != nil {
 			failed++
+			p.result.Failures[done.name] = done.guest.Message
+		} else {
+			p.result.Tests[done.name] = done.cost
 		}
-		if saveErr != nil || estimated%progressInterval != 0 {
+		if saveErr != nil || measured%progressInterval != 0 {
 			continue
 		}
-		output.Printf("%s %d/%d", k.past, estimated, total)
-		if saveErr = k.save(resultsDir, id, result, mirror); saveErr != nil {
+		p.out.Printf("measured %d/%d", measured, len(pending))
+		if saveErr = p.save(); saveErr != nil {
 			cancel()
 		}
 	}
-	err := group.Wait()
 	if saveErr != nil {
 		return saveErr
 	}
-	// Only a failure before the first outcome leaves the artifact without an
-	// estimation. Such an estimate saves nothing.
-	if len(result.Tests) == 0 && len(result.Failures) == 0 {
+	// An estimate without any record saves nothing.
+	if len(p.result.Tests)+len(p.result.Failures) == 0 {
 		return err
 	}
-	if writeErr := k.save(resultsDir, id, result, mirror); err == nil {
-		err = writeErr
-	}
-	if err != nil {
+	if err := errors.Join(err, p.save()); err != nil {
 		return err
 	}
-	output.Printf("%s %d tests, %d failed", k.past, estimated, failed)
+	p.out.Printf("measured %d tests, %d failed", measured, failed)
 	return nil
 }
 
-// record files one outcome.
-func record(result *artifact, done outcome) {
-	if done.guest != nil {
-		result.Failures[done.name] = done.guest.Message
-		return
+// A profile writes the pprof file before the record that names it.
+func (p *progress) measure(ctx context.Context, client *ereserver.Client, input job) (*ereserver.CostEstimation, error) {
+	if !p.profile {
+		return client.ExecuteEstimatedCost(ctx, input.stdin)
 	}
-	result.Tests[done.name] = done.cost
+	profiled, err := client.Profile(ctx, input.stdin)
+	if err != nil {
+		return nil, err
+	}
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, _ = writer.Write(profiled.Pprof)
+	_ = writer.Close()
+	if err := writeFile(p.pprofPath(p.resultsDir, p.id, input.name), compressed.Bytes()); err != nil {
+		return nil, err
+	}
+	// A copy keeps the pprof profile out of the artifact memory.
+	cost := profiled.CostEstimation
+	return &cost, nil
 }
 
-// pendingTests are the tests the artifact holds neither a cost nor a failure
-// for. A recorded failure is a guest exit on the test's input, so it stays.
+// A recorded failure is a guest exit on the input of the test, so it is final.
 func pendingTests(names []string, result *artifact) map[string]struct{} {
-	pending := make(map[string]struct{}, len(names))
+	pending := map[string]struct{}{}
 	for _, name := range names {
-		_, estimated := result.Tests[name]
+		_, measured := result.Tests[name]
 		_, failed := result.Failures[name]
-		if !estimated && !failed {
+		if !measured && !failed {
 			pending[name] = struct{}{}
 		}
 	}
 	return pending
 }
 
-// reuseEstimates copies into the artifact every estimation it lacks from the
-// other estimates of the results directory with the same image, ELF, and
-// suite. It copies from the estimates of runs and of configurations. A rerun
-// of a guest then starts from the estimations of the earlier estimate. It
-// returns the number of copied records, and the id of the estimate that each
-// copied cost comes from, keyed by test name.
-func (k *kind) reuseEstimates(resultsDir, id string, names []string, result *artifact) (int, map[string]string, error) {
+func (p *progress) reuse(names []string) (map[string]string, error) {
 	reused := 0
 	sources := map[string]string{}
-	err := k.scanEstimates(resultsDir, func(otherID string, other *artifact) {
-		if otherID == id || !sameEstimation(other, result) {
+	err := p.scan(p.resultsDir, func(otherID string, other *artifact) {
+		if otherID == p.id || !sameEstimation(other, p.result) {
 			return
 		}
-		for name := range pendingTests(names, result) {
+		for name := range pendingTests(names, p.result) {
 			if cost, ok := other.Tests[name]; ok {
-				result.Tests[name] = cost
-				sources[name] = otherID
+				p.result.Tests[name], sources[name] = cost, otherID
 				reused++
 			} else if message, ok := other.Failures[name]; ok {
-				result.Failures[name] = message
+				p.result.Failures[name] = message
 				reused++
 			}
 		}
 	})
-	return reused, sources, err
+	if reused > 0 {
+		p.out.Printf("%s: reused %d records of earlier %ss", p.Name, reused, p.Name)
+	}
+	return sources, err
 }
 
-// linkTestFiles hard links the test file of each test in sources into the
-// estimate id. sources maps a test name to the estimate that holds its file.
-// It does nothing when the records of the kind have no file.
-func (k *kind) linkTestFiles(resultsDir, id string, sources map[string]string) error {
-	if k.testFile == "" {
+// The pprof links land right before a save, so an earlier failure leaves none.
+func (p *progress) linkPprofs(sources map[string]string) error {
+	if !p.profile {
 		return nil
 	}
-	estimates := filepath.Join(resultsDir, k.dir)
 	for name, otherID := range sources {
-		destination := k.testFilePath(filepath.Join(estimates, id), name)
+		destination := p.pprofPath(p.resultsDir, p.id, name)
 		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 			return err
 		}
-		// An interrupted earlier invocation can leave a test file without its
-		// record.
+		// An interrupted run can leave a pprof file without its record.
 		if err := os.Remove(destination); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		if err := os.Link(k.testFilePath(filepath.Join(estimates, otherID), name), destination); err != nil {
+		if err := os.Link(p.pprofPath(p.resultsDir, otherID, name), destination); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// testFilePath is the test file of the test name in the directory of an
-// estimate. Its path is the one that benchmarkoor gives the results of the test.
-func (k *kind) testFilePath(estimateDir, name string) string {
-	return filepath.Join(estimateDir, sanitizeResultPath(name), k.testFile)
-}
-
-// scanEstimates passes the id and the artifact of every estimate of the
-// results directory to visit, in id order.
-func (k *kind) scanEstimates(resultsDir string, visit func(id string, estimated *artifact)) error {
-	entries, err := os.ReadDir(filepath.Join(resultsDir, k.dir))
+func (k Kind) scan(resultsDir string, visit func(id string, other *artifact)) error {
+	entries, err := os.ReadDir(k.dir(resultsDir, ""))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -819,66 +452,39 @@ func (k *kind) scanEstimates(resultsDir string, visit func(id string, estimated 
 		if !entry.IsDir() {
 			continue
 		}
-		estimated, err := readArtifact(k.artifactPath(resultsDir, entry.Name()))
+		other, err := readArtifact(k.artifactPath(resultsDir, entry.Name()))
 		if err != nil {
 			return err
 		}
-		visit(entry.Name(), estimated)
+		visit(entry.Name(), other)
 	}
 	return nil
 }
 
-// sameEstimation reports whether two artifacts estimate the same suite with the
-// same image and ELF, so that their estimations are interchangeable.
 func sameEstimation(a, b *artifact) bool {
 	return a.Image == b.Image && a.ELFSHA256 == b.ELFSHA256 && a.SuiteHash == b.SuiteHash
 }
 
-// artifactPath is the artifact of the estimate id in the results directory.
-func (k *kind) artifactPath(resultsDir, id string) string {
-	return filepath.Join(resultsDir, k.dir, id, k.artifactName)
-}
-
-// checkResumable rejects an artifact an earlier command filled under another
-// image or another ELF, since its costs belong to that guest program.
-func (k *kind) checkResumable(path string, result *artifact, image, elfSHA256 string) error {
-	if len(result.Tests) == 0 && len(result.Failures) == 0 {
-		return nil
-	}
-	if result.Image == image && result.ELFSHA256 == elfSHA256 {
-		return nil
-	}
-	return fmt.Errorf("%s holds %s of image %s and elf %s, not of image %s and elf %s, so remove it to %s again",
-		path, k.records, result.Image, result.ELFSHA256, image, elfSHA256, k.name)
-}
-
-// readMirror reads the mirror of a profile, the estimate at its id that the
-// profile also writes. The mirror is nil for an estimate. It is also nil when
-// the estimate at the id holds the estimations of another image, ELF, or
-// suite, since that estimate stays as it is.
-func (k *kind) readMirror(resultsDir, id string, result *artifact, output io.Writer) (*artifact, error) {
-	if k != profileKind {
+// An estimate of another image, ELF, or suite at the id of a profile is no mirror.
+func (p *progress) readMirror() (*artifact, error) {
+	if !p.profile {
 		return nil, nil
 	}
-	path := estimateKind.artifactPath(resultsDir, id)
+	path := Estimate.artifactPath(p.resultsDir, p.id)
 	mirror, err := readArtifact(path)
 	if err != nil {
 		return nil, err
 	}
-	// readArtifact gives an empty artifact for a missing file.
-	if _, err := os.Stat(path); err == nil && !sameEstimation(mirror, result) {
-		fmt.Fprintf(output, "%s: keeps %s, which holds another image, ELF, or suite\n", k.name, filepath.Join(estimatesDir, id))
+	if _, err := os.Stat(path); err == nil && !sameEstimation(mirror, p.result) {
+		p.out.Printf("%s: keeps %s, which holds another image, ELF, or suite", p.Name, filepath.Join("estimates", p.id))
 		return nil, nil
 	}
 	return mirror, nil
 }
 
-// readArtifact reads the artifact of an earlier estimation, or an empty one.
+// A missing file reads as an empty artifact.
 func readArtifact(path string) (*artifact, error) {
-	result := &artifact{
-		Tests:    map[string]*ereserver.CostEstimation{},
-		Failures: map[string]string{},
-	}
+	result := &artifact{Tests: map[string]*ereserver.CostEstimation{}, Failures: map[string]string{}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return result, nil
@@ -892,28 +498,23 @@ func readArtifact(path string) (*artifact, error) {
 	return result, nil
 }
 
-// save writes the artifact of the estimate id. A profile with a mirror also
-// writes the artifact as the estimate of the same id, with the records of the
-// mirror that the artifact does not replace.
-func (k *kind) save(resultsDir, id string, result, mirror *artifact) error {
-	if err := writeArtifact(k.artifactPath(resultsDir, id), result); err != nil || mirror == nil {
+func (p *progress) save() error {
+	if err := writeArtifact(p.artifactPath(p.resultsDir, p.id), p.result); err != nil || p.mirror == nil {
 		return err
 	}
-	merged := *result
-	merged.Tests, merged.Failures = maps.Clone(mirror.Tests), maps.Clone(mirror.Failures)
-	for name := range result.Tests {
+	merged := *p.result
+	merged.Tests, merged.Failures = maps.Clone(p.mirror.Tests), maps.Clone(p.mirror.Failures)
+	for name := range p.result.Tests {
 		delete(merged.Failures, name)
 	}
-	for name := range result.Failures {
+	for name := range p.result.Failures {
 		delete(merged.Tests, name)
 	}
-	maps.Copy(merged.Tests, result.Tests)
-	maps.Copy(merged.Failures, result.Failures)
-	return writeArtifact(estimateKind.artifactPath(resultsDir, id), &merged)
+	maps.Copy(merged.Tests, p.result.Tests)
+	maps.Copy(merged.Failures, p.result.Failures)
+	return writeArtifact(Estimate.artifactPath(p.resultsDir, p.id), &merged)
 }
 
-// writeArtifact replaces the artifact in one step, so an interrupted write
-// leaves the last complete one in place.
 func writeArtifact(path string, result *artifact) error {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -922,7 +523,7 @@ func writeArtifact(path string, result *artifact) error {
 	return writeFile(path, append(data, '\n'))
 }
 
-// writeFile replaces the file at path with data in one step.
+// The rename keeps the last complete file on an interrupted write.
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -931,24 +532,130 @@ func writeFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := temp.Write(data); err != nil {
-		_ = temp.Close()
+	_, err = temp.Write(data)
+	// CreateTemp makes a private file, while the results are published.
+	err = errors.Join(err, temp.Close(), os.Chmod(temp.Name(), 0o644))
+	if err == nil {
+		err = os.Rename(temp.Name(), path)
+	}
+	if err != nil {
 		_ = os.Remove(temp.Name())
+	}
+	return err
+}
+
+func (k Kind) Link(ctx context.Context, runDir, estimateDir string, output io.Writer) error {
+	run, err := readRunConfig(runDir)
+	if err != nil {
 		return err
 	}
-	if err := temp.Close(); err != nil {
-		_ = os.Remove(temp.Name())
+	if estimateDir, err = filepath.Abs(estimateDir); err != nil {
 		return err
 	}
-	// A temporary file is private, while the file is published with the
-	// results.
-	if err := os.Chmod(temp.Name(), 0o644); err != nil {
-		_ = os.Remove(temp.Name())
+	resultsDir, id, oldID := run.resultsDir(), run.id(), filepath.Base(estimateDir)
+	path := k.artifactPath(resultsDir, oldID)
+	if filepath.Dir(estimateDir) != k.dir(resultsDir, "") {
+		return fmt.Errorf("%s is not in %s of the run", estimateDir, k.dir(resultsDir, ""))
+	}
+	if _, err := os.Stat(path); err != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), path); err != nil {
-		_ = os.Remove(temp.Name())
+	result, err := readArtifact(path)
+	if err != nil {
 		return err
 	}
+	if oldID == id {
+		fmt.Fprintf(output, "%s: %s already links to the run\n", k.Name, id)
+		return nil
+	}
+	if _, err := os.Stat(k.dir(resultsDir, id)); err == nil {
+		return fmt.Errorf("%s exists already", k.dir(resultsDir, id))
+	}
+	if result.SuiteHash != run.SuiteHash {
+		return fmt.Errorf("%s holds records of suite %s, not of suite %s of the run", estimateDir, result.SuiteHash, run.SuiteHash)
+	}
+	_, elfSHA256, err := resolveELF(ctx, run.ELFSource)
+	if err != nil {
+		return err
+	}
+	if result.ELFSHA256 != elfSHA256 {
+		return fmt.Errorf("%s holds records of elf %s, not of elf %s of the run", estimateDir, result.ELFSHA256, elfSHA256)
+	}
+	if err := os.Rename(estimateDir, k.dir(resultsDir, id)); err != nil {
+		return err
+	}
+	moved := true
+	if k.profile {
+		if moved, err = linkMirror(resultsDir, oldID, id, result, output); err != nil {
+			return err
+		}
+	}
+	// The rename changes a directory name that the estimate index holds.
+	if _, err := os.Stat(filepath.Join(resultsDir, "estimates", "index.json")); err == nil && moved {
+		index, err := executor.GenerateEstimateIndex(resultsDir)
+		if err != nil {
+			return err
+		}
+		if err := executor.WriteEstimateIndex(resultsDir, index, nil); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(output, "%s: linked %s to run %s\n", k.Name, oldID, id)
 	return nil
+}
+
+// An estimate at the id of the run stays.
+func linkMirror(resultsDir, oldID, id string, profiled *artifact, output io.Writer) (bool, error) {
+	// The empty ELF digest of a missing estimate matches no profile.
+	mirror, err := readArtifact(Estimate.artifactPath(resultsDir, oldID))
+	if err != nil || !sameEstimation(mirror, profiled) {
+		return false, err
+	}
+	if _, err := os.Stat(Estimate.dir(resultsDir, id)); err == nil {
+		fmt.Fprintf(output, "profile: keeps %s, since %s exists already\n", filepath.Join("estimates", oldID), filepath.Join("estimates", id))
+		return false, nil
+	}
+	err = os.Rename(Estimate.dir(resultsDir, oldID), Estimate.dir(resultsDir, id))
+	return err == nil, err
+}
+
+// MissingFiles counts tests with a cost but no pprof file, which a rerun does not measure again.
+type runStatus struct {
+	Supported    bool `json:"supported"`
+	Tests        int  `json:"tests"`
+	Failures     int  `json:"failures"`
+	Pending      int  `json:"pending"`
+	MissingFiles int  `json:"missing_files"`
+}
+
+func (k Kind) Status(runDir string, output io.Writer) error {
+	run, err := readRunConfig(runDir)
+	if err != nil {
+		return err
+	}
+	names, err := readTestNames(run.dir)
+	if err != nil {
+		return err
+	}
+	resultsDir, id := run.resultsDir(), run.id()
+	result, err := readArtifact(k.artifactPath(resultsDir, id))
+	if err != nil {
+		return err
+	}
+	_, err = ereserver.Tag(run.Metadata.Labels["zkvm"], run.Metadata.Labels["zkvm_version"], k.profile)
+	status := runStatus{Supported: err == nil, Tests: len(names), Pending: len(pendingTests(names, result))}
+	for _, name := range names {
+		if _, failed := result.Failures[name]; failed {
+			status.Failures++
+		}
+		if _, measured := result.Tests[name]; !measured || !k.profile {
+			continue
+		}
+		if _, err := os.Stat(k.pprofPath(resultsDir, id, name)); errors.Is(err, fs.ErrNotExist) {
+			status.MissingFiles++
+		} else if err != nil {
+			return err
+		}
+	}
+	return json.NewEncoder(output).Encode(status)
 }

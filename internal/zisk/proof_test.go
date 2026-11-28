@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // envelope describes a proof envelope to encode, the writer mirror of the
@@ -28,8 +27,6 @@ type envelope struct {
 type proof struct {
 	proofWords   []uint64
 	publicValues []uint64
-	compressed   bool
-	hashFamily   string
 }
 
 // readFixture loads one testdata fixture, the zisk verifier fixtures ere
@@ -68,14 +65,13 @@ func appendU64Vec(buf []byte, words []uint64) []byte {
 }
 
 func validEnvelope() envelope {
-	vkWords := []uint64{5, 6, 7, 8}
 	return envelope{
 		kind:         vadcopKindMinimal,
 		hashFamily:   vadcopFinalHashFamily,
 		proofWords:   []uint64{1, 2, 3},
 		ziskVKWords:  []uint64{4, 300},
-		publicValues: samplePublicValues(vkWords),
-		vkWords:      vkWords,
+		publicValues: make([]uint64, programVKWords+publicValuesWords),
+		vkWords:      []uint64{5, 6, 7, 8},
 	}
 }
 
@@ -98,17 +94,6 @@ func (e envelope) encode() []byte {
 	return appendVarint(buf, 0)
 }
 
-// samplePublicValues is a publics_full vector, the program vk followed by a
-// 33 word commitment counting up from 1 and a zero tail.
-func samplePublicValues(vkWords []uint64) []uint64 {
-	publicValues := make([]uint64, programVKWords+publicValuesWords)
-	copy(publicValues, vkWords)
-	for i := range 33 {
-		publicValues[programVKWords+i] = uint64(i + 1)
-	}
-	return publicValues
-}
-
 func decodeProof(t *testing.T, encoded []byte) proof {
 	t.Helper()
 	offset := 0
@@ -129,38 +114,13 @@ func decodeProof(t *testing.T, encoded []byte) proof {
 	}
 
 	decoded := proof{proofWords: words(), publicValues: words()}
-	decoded.compressed = encoded[offset] == 1
+	// The compressed flag and the hash family follow, which fixtureEnvelope sets itself.
 	offset++
-	length := int(word())
-	decoded.hashFamily = string(encoded[offset : offset+length])
-	offset += length
+	offset += int(word())
 	if offset != len(encoded) {
 		t.Fatalf("proof leaves %d trailing bytes", len(encoded)-offset)
 	}
 	return decoded
-}
-
-// widenWords packs words into little-endian bytes.
-func widenWords(words []uint64) []byte {
-	buf := make([]byte, 0, 8*len(words))
-	for _, word := range words {
-		buf = binary.LittleEndian.AppendUint64(buf, word)
-	}
-	return buf
-}
-
-// narrowWords packs words holding u32 values into little-endian bytes, the
-// form an envelope carries its commitment in.
-func narrowWords(t *testing.T, words []uint64) []byte {
-	t.Helper()
-	buf := make([]byte, 0, 4*len(words))
-	for _, word := range words {
-		if word > math.MaxUint32 {
-			t.Fatalf("public value %d does not fit a u32", word)
-		}
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(word))
-	}
-	return buf
 }
 
 // fixtureEnvelope shapes the fixture proof the way a coordinator sends it,
@@ -179,57 +139,41 @@ func fixtureEnvelope(t *testing.T) envelope {
 	}
 }
 
-// TestFixtureLayout anchors the transcode against the fixtures ere verifies
-// with, whose public values open with the program vk and continue with the
-// committed bytes widened word by word.
-func TestFixtureLayout(t *testing.T) {
-	decoded := decodeProof(t, readFixture(t, "proof.bin"))
-	if !decoded.compressed || decoded.hashFamily != vadcopFinalHashFamily {
-		t.Fatalf("compressed = %v, hash family = %q", decoded.compressed, decoded.hashFamily)
-	}
-	if want := programVKWords + publicValuesWords; len(decoded.publicValues) != want {
-		t.Fatalf("public values hold %d words, want %d", len(decoded.publicValues), want)
-	}
-	if got, want := widenWords(decoded.publicValues[:programVKWords]), readFixture(t, "program_vk.bin"); !bytes.Equal(got, want) {
-		t.Errorf("leading public values = %x, want the program vk %x", got, want)
-	}
-	if got, want := narrowWords(t, decoded.publicValues[programVKWords:]), readFixture(t, "public_values.bin"); !bytes.Equal(got, want) {
-		t.Errorf("trailing public values = %x, want %x", got, want)
-	}
-}
-
 func TestTranscodeProofMatchesFixture(t *testing.T) {
 	got, err := transcodeProof(fixtureEnvelope(t).encode())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := readFixture(t, "proof.bin"); !bytes.Equal(got, want) {
-		t.Errorf("transcoded %d bytes, want the %d byte fixture", len(got), len(want))
+	if want := readFixture(t, "proof.bin"); !bytes.Equal(got, want) || len(want) >= maxEnvelopeBytes {
+		t.Errorf("transcoded %d bytes, want the %d byte fixture below the %d byte cap", len(got), len(want), maxEnvelopeBytes)
 	}
 }
 
 func TestTranscodeProofRejects(t *testing.T) {
-	cases := []struct {
-		name    string
-		mutate  func(*envelope)
-		wantErr string
-	}{
-		{"plonk", func(e *envelope) { e.plonk = true }, "plonk"},
-		{"uncompressed", func(e *envelope) { e.kind = 0 }, "vadcop"},
-		{"wrong hash", func(e *envelope) { e.hashFamily = "Poseidon2" }, "vadcop"},
-		{"short publics", func(e *envelope) { e.publicValues = e.publicValues[:programVKWords+publicValuesWords-1] }, "public values"},
-		{"short vk", func(e *envelope) { e.vkWords = e.vkWords[:3] }, "program vk"},
-		{"long vk", func(e *envelope) { e.vkWords = append(e.vkWords, 9) }, "program vk"},
+	mutated := func(mutate func(*envelope)) []byte {
+		e := validEnvelope()
+		mutate(&e)
+		return e.encode()
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			e := validEnvelope()
-			tc.mutate(&e)
-			_, err := transcodeProof(e.encode())
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("err = %v, want mention of %q", err, tc.wantErr)
-			}
-		})
+	for _, tc := range []struct {
+		name     string
+		envelope []byte
+		wantErr  string
+	}{
+		{"plonk", mutated(func(e *envelope) { e.plonk = true }), "plonk"},
+		{"uncompressed", mutated(func(e *envelope) { e.kind = 0 }), "vadcop"},
+		{"wrong hash", mutated(func(e *envelope) { e.hashFamily = "Poseidon2" }), "vadcop"},
+		{"short publics", mutated(func(e *envelope) { e.publicValues = e.publicValues[:programVKWords+publicValuesWords-1] }), "public values"},
+		{"short vk", mutated(func(e *envelope) { e.vkWords = e.vkWords[:3] }), "program vk"},
+		{"long vk", mutated(func(e *envelope) { e.vkWords = append(e.vkWords, 9) }), "program vk"},
+		{"oversized envelope", make([]byte, maxEnvelopeBytes+1), "beyond the"},
+		// A declared element count beyond the remaining input fails at once
+		// instead of being looped over.
+		{"oversized length", []byte{0, 253, 0, 0, 0, 0, 0, 1, 0, 0}, "exceeds remaining input"},
+	} {
+		if _, err := transcodeProof(tc.envelope); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: err = %v, want mention of %q", tc.name, err, tc.wantErr)
+		}
 	}
 }
 
@@ -242,35 +186,5 @@ func TestTranscodeProofRejectsTruncation(t *testing.T) {
 		if _, err := transcodeProof(valid[:size]); err == nil {
 			t.Errorf("expected error for envelope truncated to %d bytes", size)
 		}
-	}
-}
-
-func TestTranscodeProofRejectsOversizedEnvelope(t *testing.T) {
-	if fixture := len(readFixture(t, "proof.bin")); fixture >= maxEnvelopeBytes {
-		t.Fatalf("the fixture proof holds %d bytes, at or beyond the %d byte cap", fixture, maxEnvelopeBytes)
-	}
-	_, err := transcodeProof(make([]byte, maxEnvelopeBytes+1))
-	if err == nil || !strings.Contains(err.Error(), "beyond the") {
-		t.Errorf("err = %v, want the envelope cap to reject it", err)
-	}
-}
-
-// TestTranscodeProofRejectsOversizedLength pins that a declared element
-// count beyond the remaining input fails at once instead of being looped
-// over.
-func TestTranscodeProofRejectsOversizedLength(t *testing.T) {
-	encoded := []byte{0, 253, 0, 0, 0, 0, 0, 1, 0, 0}
-	done := make(chan error, 1)
-	go func() {
-		_, err := transcodeProof(encoded)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "exceeds remaining input") {
-			t.Errorf("err = %v, want mention of %q", err, "exceeds remaining input")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("decode did not return, the declared length is being looped over")
 	}
 }

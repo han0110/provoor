@@ -10,8 +10,7 @@ set -euo pipefail
 # caller cannot derive, so the one newer than this marker is this run's. More
 # than one match means a concurrent setup shares the cache and no longer
 # identifies the guest.
-marker=/tmp/zisk-program-setup-marker
-touch "${marker}"
+marker=$(mktemp)
 
 cargo-zisk-dev-gpu program-setup --elf "${ELF_PATH}" --proving-key "${PROVING_KEY_DIR}" -g
 
