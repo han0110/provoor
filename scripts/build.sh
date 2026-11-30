@@ -18,7 +18,7 @@ usage() {
 }
 
 # cgo links the ere verifier that scripts/fetch-verifier.sh leaves in
-# internal/ereverifier/lib.
+# pkg/ereverifier/lib.
 build_provoor() {
     echo "building provoor" >&2
     cd "${REPO_DIR}"

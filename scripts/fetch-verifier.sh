@@ -3,13 +3,13 @@
 set -euo pipefail
 
 # Downloads the ere verifier static library and header into the directory the
-# cgo directives of internal/ereverifier resolve against. The digest of every
+# cgo directives of pkg/ereverifier resolve against. The digest of every
 # published archive is pinned here, because a release asset can be replaced
 # after it is published.
 
 ERE_VERSION=v0.20.2
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-LIB_DIR="${REPO_DIR}/internal/ereverifier/lib"
+LIB_DIR="${REPO_DIR}/pkg/ereverifier/lib"
 
 case "$(uname -s)" in
     Linux)  os=linux ;;

@@ -2,7 +2,7 @@
 !go.mod
 !go.sum
 !cmd
-!internal
+!pkg
 !benchmarkoor/go.mod
 !benchmarkoor/pkg
 !scripts
