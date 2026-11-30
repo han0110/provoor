@@ -52,7 +52,7 @@ make build
 scripts/build.sh benchmarkoor
 cp .env.example .env   # fill in the rig hosts
 scripts/provoor.sh up --config examples/<zkvm>-4x4.example.yaml
-scripts/benchmarkoor.sh run --config benchmarkoor/examples/provoor/<zkvm>-eest-v21.0.5-30M.example.yaml
+scripts/benchmarkoor.sh run --config benchmarkoor/examples/provoor/<zkvm>-eest-v21.0.7-30M.example.yaml
 scripts/provoor.sh down --config examples/<zkvm>-4x4.example.yaml
 ```
 
