@@ -62,7 +62,7 @@
 
 ## Configuration
 
-The [README](../../README.md#configuration) lists the main keys every zkVM shares.
+[Configuration](../configuration.md#cluster-configuration) lists the main keys every zkVM shares.
 
 | Key                             | Default                                            | Meaning                                                                                      |
 | ------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------- |
@@ -98,7 +98,7 @@ The [README](../../README.md#configuration) lists the main keys every zkVM share
 - The coordinator replays each guest setup to every worker that registers, and two setups in a row corrupt the earlier guest. Each forwarder therefore asks the supervisor on port 7002 to end the coordinator before it registers, and the restart policy starts the replacement.
 - The restart count of `zisk-coordinator` climbs by one per forwarder start as well as per failure.
 - The supervisor sends SIGTERM at once and SIGKILL 5 s later. A requested end with a clean exit reports 1, so the restart policy starts the replacement. A coordinator that fails on its own carries its own exit code, and a signaled one reports 128 plus the signal.
-- `serve` restarts the coordinator, registers the ELF, and runs the guest setup before it prints `stateless validator <name> registered, hash <id>`. The setup reads the cache, so the ROM and assembly generation stays outside a benchmark run.
+- `serve` restarts the coordinator, registers the ELF, and runs the guest setup before the warmup proof. The setup reads the cache, so the ROM and assembly generation stays outside a benchmark run.
 - `serve` reads `proof_start` and `tasks` off the `ExecutionStats` of every prove job, and `proof_timings` and the coordinator and worker stamps off each task. The fields make the `pipeline` of the metric line, one bar per witness build, per stage 1 contribution, per proof, and per root step of the contributions phase. A coordinator that reports no proof start, no task, or no record leaves it out.
 - The readiness wait returns at once, and the submit retry loop waits out a cluster that refuses the job.
 

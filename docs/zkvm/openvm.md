@@ -60,7 +60,7 @@
 
 ## Configuration
 
-The [README](../../README.md#configuration) lists the main keys every zkVM shares.
+[Configuration](../configuration.md#cluster-configuration) lists the main keys every zkVM shares.
 
 | Key                        | Default                                         | Meaning                                                                                |
 | -------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -91,7 +91,7 @@ The [README](../../README.md#configuration) lists the main keys every zkVM share
 
 - Keygen is deterministic, so no bytes cross hosts, and a failed run removes the partial program directory.
 - The program name is `program-<first 8 bytes of sha256(elf) in hex>`. The `--elf` of `serve` must therefore be byte identical to the `guests[].elf` of the deployment.
-- `serve` checks the vk the cluster holds for the program against `--vk` and polls `/readyz` until every worker registers. It then prints `stateless validator <name> provisioned, program <name>`.
+- `serve` checks the vk the cluster holds for the program against `--vk` and polls `/readyz` until every worker registers. It then starts the warmup proof.
 - `serve` reads `GET /proof_pipeline/{uuid}` and `GET /workers` after every proof. The two answers make the `pipeline` of the metric line.
 - `up` fixes the loadout in `EDGE_PROGRAMS`, and the coordinator refuses proofs for any other program.
 - The coordinator accepts one proof at a time.
