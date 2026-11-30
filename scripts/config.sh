@@ -76,7 +76,8 @@ absolute() {
 }
 
 # materialize substitutes by variable name, so text outside a placeholder is
-# left alone. An unset or empty variable stops the run.
+# left alone. An unset or empty variable stops the run. A comment line names
+# no variable.
 materialize() {
     local template="$1"
     local generated="${template%.example.yaml}.yaml"
@@ -88,7 +89,7 @@ materialize() {
     # provoor expands nothing, so an unbraced reference reaches the cluster
     # verbatim.
     local unbraced=()
-    mapfile -t unbraced < <(grep -oE '\$[A-Za-z_][A-Za-z0-9_]*' "${template}" | sort -u)
+    mapfile -t unbraced < <(grep -v '^[[:space:]]*#' "${template}" | grep -oE '\$[A-Za-z_][A-Za-z0-9_]*' | sort -u)
     if (( ${#unbraced[@]} > 0 )); then
         echo "error: ${template} has unbraced ${unbraced[*]}, write \${NAME}" >&2
         exit 1
@@ -107,7 +108,7 @@ materialize() {
         fi
         names+=("\$${name}")
         assignments+=("${name}=${env_value}")
-    done < <(grep -oE '\$\{[A-Za-z0-9_]+\}' "${template}" | tr -d '${}' | sort -u)
+    done < <(grep -v '^[[:space:]]*#' "${template}" | grep -oE '\$\{[A-Za-z0-9_]+\}' | tr -d '${}' | sort -u)
     if (( ${#missing[@]} > 0 )); then
         echo "error: ${ENV_FILE} does not set ${missing[*]}" >&2
         exit 1
