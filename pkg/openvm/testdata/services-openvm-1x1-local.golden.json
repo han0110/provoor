@@ -11,7 +11,7 @@
           "RUST_LOG=info",
           "RUST_BACKTRACE=1",
           "NO_COLOR=1",
-          "EDGE_PROGRAMS=[{\"name\":\"program-d126bea9b16d286d\",\"version\":0}]"
+          "EDGE_PROGRAMS=[{\"name\":\"program-a8cb7253db7d92be\",\"version\":0}]"
         ],
         "Image": "ghcr.io/han0110/provoor/openvm:2.1.0-preview",
         "Volumes": {
@@ -94,7 +94,7 @@
           "NO_COLOR=1",
           "VPMM_PAGE_SIZE=16777216",
           "VPMM_PAGES=0",
-          "EDGE_PROGRAMS=[{\"name\":\"program-d126bea9b16d286d\",\"version\":0}]",
+          "EDGE_PROGRAMS=[{\"name\":\"program-a8cb7253db7d92be\",\"version\":0}]",
           "OPENVM_RVR_NATIVE_CACHE_DIR=/var/cache/openvm-rvr"
         ],
         "Image": "ghcr.io/han0110/provoor/openvm:2.1.0-preview"
