@@ -3,21 +3,21 @@
 # pkg/ereverifier/lib.
 ARG VERIFIER_LIB=release
 
-FROM golang:1.24-bookworm AS verifier-release
+FROM golang:1.26-bookworm AS verifier-release
 
 WORKDIR /src
 
 COPY scripts/ scripts/
 RUN scripts/fetch-verifier.sh
 
-FROM golang:1.24-bookworm AS verifier-local
+FROM golang:1.26-bookworm AS verifier-local
 
 WORKDIR /src
 COPY pkg/ereverifier/lib/ pkg/ereverifier/lib/
 
 FROM verifier-${VERIFIER_LIB} AS verifier
 
-FROM golang:1.24-bookworm AS build
+FROM golang:1.26-bookworm AS build
 
 ARG VERSION=dev
 
