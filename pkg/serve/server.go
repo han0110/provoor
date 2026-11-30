@@ -27,14 +27,14 @@ const (
 	OnClusterErrorFailRun = "fail-run"
 )
 
-// warmupInput is the 60M gas PUSH28 block of execution-specs at tests-zkevm@v21.0.1.
+// warmupInput is the 60M gas PUSH28 block of execution-specs at tests-zkevm-benchmark@v21.0.7.
 // Its about 230 segments give a shard to each worker of a cluster up to that size.
 //
 //go:embed warmup-input.bin
 var warmupInput []byte
 
 // A guest that commits to another output did not run the warmup block.
-var warmupOutput = mustHex("c26fa548f160616d5ad455673ec0775fba5c1453196f8c8825af28391fa53bcb0101000000000000000115")
+var warmupOutput = mustHex("03ec69a8f9275e2b95cce7a3e39a2d3fb7c6f8f31ef54d192aa94c1d00d5dbd90101000000000000000115")
 
 // Prover proves one input on the cluster.
 type Prover interface {

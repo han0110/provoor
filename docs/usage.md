@@ -49,7 +49,7 @@ Run `scripts/benchmarkoor.sh run` on the coordinator host, so the stateless inpu
 | `--timeout`                       | `10m`       | budget of one proof                                             |
 | `--on-cluster-error`              | `fail-test` | `fail-test` answers the error and continues, `fail-run` exits 1 |
 
-- At startup the forwarder proves a warmup block, the 60M gas PUSH28 block that execution-specs `tests/benchmark` fills at `tests-zkevm@v21.0.1`, so each worker pays its one-time costs before the first measured proof. It listens only after the warmup, so the run configurations set `ready_timeout: 15m`.
+- At startup the forwarder proves a warmup block, the 60M gas PUSH28 block of `tests-zkevm-benchmark@v21.0.7`, so each worker pays its one-time costs before the first measured proof. It listens only after the warmup, so the run configurations set `ready_timeout: 15m`.
 - One proof runs at a time. A cluster error answers JSON-RPC error `-32000`.
 - The forwarder verifies each proof with the ere verifier against the `.vk` beside the guest ELF. A test passes only when the verified public values match the expected output.
 - `up` and `serve` check the key derived from the ELF against the configured one at startup. A mismatch stops both before the first measured proof.
