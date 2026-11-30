@@ -385,13 +385,14 @@ func TestRestartAddress(t *testing.T) {
 // landed request reads on the wire.
 func TestAskRestart(t *testing.T) {
 	for _, tc := range []struct {
-		name, refusal       string
-		silent, unreachable bool
-		wantErr             string
+		name, refusal                  string
+		silent, unreachable, cancelled bool
+		wantErr                        string
 	}{
 		{name: "landed"},
 		{name: "refused", refusal: "expected the verb restart", wantErr: "expected the verb restart"},
 		{name: "silent", silent: true, wantErr: "waiting for the coordinator"},
+		{name: "context ends", silent: true, cancelled: true, wantErr: "context canceled"},
 		{name: "unreachable", unreachable: true, wantErr: "reaching the coordinator supervisor"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -431,7 +432,18 @@ func TestAskRestart(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
+			if tc.cancelled {
+				time.AfterFunc(50*time.Millisecond, cancel)
+			}
+
+			started := time.Now()
+
 			err = askRestart(ctx, listener.Addr().String())
+
+			if tc.cancelled && time.Since(started) > 500*time.Millisecond {
+				t.Errorf("askRestart returned %v after the cancel, want at once", time.Since(started))
+			}
+
 			if tc.wantErr == "" {
 				if verb := <-seen; err != nil || verb != "restart" {
 					t.Errorf("askRestart = %v after sending %q, want nil after restart", err, verb)

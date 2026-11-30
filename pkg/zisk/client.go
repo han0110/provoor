@@ -3,6 +3,7 @@ package zisk
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -127,10 +128,8 @@ func askRestart(ctx context.Context, address string) error {
 	}
 
 	defer func() { _ = conn.Close() }()
-
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
+	// The close ends the read at a cancel and at the deadline.
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 
 	if _, writeErr := io.WriteString(conn, "restart\n"); writeErr != nil {
 		return fmt.Errorf("asking %s to restart the coordinator: %w", address, writeErr)
@@ -142,7 +141,7 @@ func askRestart(ctx context.Context, address string) error {
 	}
 
 	if err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("waiting for the coordinator on %s to end: %w", address, err)
+		return fmt.Errorf("waiting for the coordinator on %s to end: %w", address, cmp.Or(ctx.Err(), err))
 	}
 
 	return nil
