@@ -62,6 +62,10 @@ func runServe(ctx context.Context, stdout io.Writer, flags *serveFlags) error {
 
 	config := flags.config
 	config.ClientVersion = deploy.GuestELFName(flags.elfSource)
+	// A timeout of zero or less selects the default.
+	if config.Budget <= 0 {
+		config.Budget = prove.DefaultBudget
+	}
 
 	if err := config.Validate(); err != nil {
 		return err
