@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/han0110/provoor/pkg/deploy"
+	"github.com/han0110/provoor/pkg/docker"
 	"github.com/han0110/provoor/pkg/estimate"
 	"github.com/han0110/provoor/pkg/openvm"
 	"github.com/han0110/provoor/pkg/prove"
@@ -24,7 +25,7 @@ func newRoot(logger *slog.Logger) *cobra.Command {
 
 	root.AddCommand(
 		newUpCmd(logger),
-		newDownCmd(logger),
+		newDownCmd(deploy.NewEngine(logger, docker.Dial), isTerminal),
 		newPsCmd(logger),
 		newLogsCmd(logger),
 		newServeCmd(),

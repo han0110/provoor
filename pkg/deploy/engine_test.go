@@ -80,7 +80,7 @@ func (t *toy) Containers() []Deployed {
 
 	deployed = append(deployed, Deployed{Host: t.cfg.Coordinator.SSH, Name: "toy-coordinator", Label: CoordinatorName})
 	for i, worker := range t.cfg.Workers {
-		deployed = append(deployed, Deployed{Host: worker.SSH, Name: toyWorker, Label: WorkerName(i, gpu0)})
+		deployed = append(deployed, Deployed{Host: worker.SSH, Name: toyWorker, Label: WorkerName(i, gpu0), Volumes: []string{"provoor-toy-cache-1"}})
 	}
 
 	return deployed
@@ -639,10 +639,11 @@ func TestUpRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		upFirst bool
+		dryRun  bool // DryRun refuses it with the error of Up
 		setup   func(daemons map[string]*dockertest.Daemon, b *toy)
 		want    string
 	}{
-		{name: "one daemon under two names", want: "a and devops@a", setup: func(daemons map[string]*dockertest.Daemon, b *toy) {
+		{name: "one daemon under two names", dryRun: true, want: "a and devops@a", setup: func(daemons map[string]*dockertest.Daemon, b *toy) {
 			daemons["devops@a"] = daemons["a"]
 			b.cfg.Workers = []Worker{{Node: Node{SSH: "a"}}, {Node: Node{SSH: "devops@a"}}}
 		}},
@@ -652,7 +653,7 @@ func TestUpRefusals(t *testing.T) {
 		{name: "busy port", want: "port 7001 on b", setup: func(daemons map[string]*dockertest.Daemon, _ *toy) {
 			answer(daemons["b"], []int{7001}, -1)
 		}},
-		{name: "other cluster on b and a stopped coordinator on a", upFirst: true, want: "another cluster", setup: func(daemons map[string]*dockertest.Daemon, _ *toy) {
+		{name: "other cluster on b and a stopped coordinator on a", upFirst: true, dryRun: true, want: "another cluster", setup: func(daemons map[string]*dockertest.Daemon, _ *toy) {
 			_ = daemons["a"].ContainerStop(context.Background(), "toy-coordinator", container.StopOptions{})
 			daemons["b"].AddContainer("openvm-worker-0", map[string]string{docker.Label: openvm}, true)
 		}},
@@ -676,8 +677,15 @@ func TestUpRefusals(t *testing.T) {
 				before[ssh] = daemon.Snapshot()
 			}
 
-			if err := engine.Up(ctx, b, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			dryRunErr := engine.DryRun(ctx, b, io.Discard)
+
+			err := engine.Up(ctx, b, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("Up = %v, want %q", err, tc.want)
+			}
+
+			if tc.dryRun && (dryRunErr == nil || dryRunErr.Error() != err.Error()) {
+				t.Errorf("DryRun = %v, want the error of Up %v", dryRunErr, err)
 			}
 
 			expectSnapshots(t, daemons, before, "after Up")
@@ -688,6 +696,117 @@ func TestUpRefusals(t *testing.T) {
 
 			if got := b.prepared(); !reflect.DeepEqual(got, prepared) {
 				t.Errorf("Prepare ran %v times, want %v", got, prepared)
+			}
+		})
+	}
+}
+
+// DryRun prints the plan of Up and makes only read-only daemon calls.
+func TestDryRun(t *testing.T) {
+	readOnly := []string{"Close", "Info", "ImageInspect", "ContainerList", "ContainerInspect", "VolumeInspect", "VolumeList"}
+
+	for _, tc := range []struct {
+		name  string
+		setup func(ctx context.Context, engine *Engine, daemons map[string]*dockertest.Daemon) error
+		want  string
+	}{
+		{
+			name: "fresh hosts",
+			setup: func(_ context.Context, _ *Engine, daemons map[string]*dockertest.Daemon) error {
+				for _, daemon := range daemons {
+					daemon.RemoveImage("toy:1")
+				}
+
+				return nil
+			},
+			want: `NODE      KIND        NAME                  STATE     ACTION
+a         image       toy:1                 absent    pull
+a         volume      provoor-toy-cache-1   absent    create
+a         setup       toy                   -         run
+a         container   toy-coordinator       absent    create
+a         container   toy-worker            absent    create
+a         container   provoor-dcgm-a        absent    create
+b         image       toy:1                 absent    pull
+b         volume      provoor-toy-cache-1   absent    create
+b         setup       toy                   -         run
+b         container   toy-worker            absent    create
+b         container   provoor-node-b        absent    create
+`,
+		},
+		{
+			name: "running cluster",
+			setup: func(ctx context.Context, engine *Engine, _ map[string]*dockertest.Daemon) error {
+				return engine.Up(ctx, newToy(), io.Discard)
+			},
+			want: `NODE      KIND        NAME                  STATE     ACTION
+a         image       toy:1                 present   pull
+a         volume      provoor-toy-cache-1   present   keep
+a         setup       toy                   -         skip
+a         container   toy-coordinator       running   keep
+a         container   toy-worker            running   keep
+a         container   provoor-dcgm-a        running   keep
+b         image       toy:1                 present   pull
+b         volume      provoor-toy-cache-1   present   keep
+b         setup       toy                   -         skip
+b         container   toy-worker            running   keep
+b         container   provoor-node-b        running   keep
+`,
+		},
+		{
+			name: "stopped worker on b",
+			setup: func(ctx context.Context, engine *Engine, daemons map[string]*dockertest.Daemon) error {
+				if err := engine.Up(ctx, newToy(), io.Discard); err != nil {
+					return err
+				}
+
+				return daemons["b"].ContainerStop(ctx, toyWorker, container.StopOptions{})
+			},
+			want: `NODE      KIND        NAME                  STATE     ACTION
+a         image       toy:1                 present   pull
+a         volume      provoor-toy-cache-1   present   keep
+a         setup       toy                   -         skip
+a         container   toy-coordinator       running   keep
+a         container   toy-worker            running   keep
+a         container   provoor-dcgm-a        running   keep
+b         image       toy:1                 present   pull
+b         volume      provoor-toy-cache-1   present   keep
+b         setup       toy                   -         run
+b         container   toy-worker            exited    replace
+b         container   provoor-node-b        running   keep
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			daemons := newCluster()
+			engine := engineFor(daemons, io.Discard)
+
+			if err := tc.setup(ctx, engine, daemons); err != nil {
+				t.Fatal(err)
+			}
+
+			before, calls := snapshots{}, map[string]int{}
+			for ssh, daemon := range daemons {
+				before[ssh], calls[ssh] = daemon.Snapshot(), daemon.Calls()
+			}
+
+			var out bytes.Buffer
+			if err := engine.DryRun(ctx, newToy(), &out); err != nil {
+				t.Fatal(err)
+			}
+
+			if out.String() != tc.want {
+				t.Errorf("DryRun printed\n%s\nwant\n%s", out.String(), tc.want)
+			}
+
+			expectSnapshots(t, daemons, before, "after DryRun")
+
+			for ssh, daemon := range daemons {
+				for _, method := range daemon.Methods()[calls[ssh]:] {
+					if !slices.Contains(readOnly, method) {
+						t.Errorf("DryRun called %s on %s", method, ssh)
+					}
+				}
 			}
 		})
 	}

@@ -2,15 +2,25 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/han0110/provoor/pkg/deploy"
+	"github.com/han0110/provoor/pkg/docker"
+	"github.com/han0110/provoor/pkg/docker/dockertest"
 )
+
+var update = flag.Bool("update", false, "rewrite the help goldens")
 
 func TestHelpGolden(t *testing.T) {
 	paths, err := filepath.Glob("testdata/help/*.txt")
@@ -18,16 +28,12 @@ func TestHelpGolden(t *testing.T) {
 		t.Fatalf("help goldens = %v, %v", paths, err)
 	}
 
+	// The concurrency default follows the CPU count of the host.
+	hostDefault := fmt.Sprintf("(default %d)", min(16, runtime.NumCPU()))
+
 	for _, path := range paths {
 		name := strings.TrimSuffix(filepath.Base(path), ".txt")
 		t.Run(name, func(t *testing.T) {
-			golden, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			// The concurrency default follows the CPU count of the host.
-			want := strings.ReplaceAll(string(golden), "(default 16)", fmt.Sprintf("(default %d)", min(16, runtime.NumCPU())))
-
 			var got bytes.Buffer
 
 			root := newRoot(slog.New(slog.DiscardHandler))
@@ -38,8 +44,91 @@ func TestHelpGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if got.String() != want {
+			if *update {
+				if err := os.WriteFile(path, []byte(strings.ReplaceAll(got.String(), hostDefault, "(default 16)")), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			golden, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if want := strings.ReplaceAll(string(golden), "(default 16)", hostDefault); got.String() != want {
 				t.Errorf("help =\n%s\nwant\n%s", got.String(), want)
+			}
+		})
+	}
+}
+
+// down --volumes removes the containers and the volumes only after a yes.
+func TestDownVolumesConfirm(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "zisk.yaml")
+	if err := os.WriteFile(config, []byte("zkvm: zisk\nzkvm_version: 1.4.0-alpha\nguests:\n  - { elf: /guests/a.elf, vk: /guests/a.vk }\nworkers:\n  - { gpu: { device_ids: [0] } }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	listing := "Volumes to remove (2):\n  - provoor-zisk-cache-1.4.0-alpha on local\n  - provoor-zisk-proving-key-1.4.0-alpha on local\n" +
+		"Remove the containers and these volumes? [y/N] "
+	zisk := map[string]string{docker.Label: "zisk"}
+	foreign := map[string]map[string]string{"container/postgres": nil, "volume/data": nil}
+
+	for _, tc := range []struct {
+		name     string
+		force    bool
+		input    string
+		terminal bool
+		wantErr  string
+	}{
+		{name: "yes", input: "Y\n", terminal: true},
+		{name: "no", input: "n\n", terminal: true, wantErr: "down cancelled, nothing was removed"},
+		{name: "end of input", terminal: true, wantErr: "down cancelled, nothing was removed"},
+		{name: "force", force: true},
+		{name: "no terminal", input: "y\n", wantErr: "pass --force"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			daemon := dockertest.New()
+			daemon.AddContainer("postgres", nil, true)
+			daemon.AddVolume("data", nil)
+
+			for _, name := range []string{"zisk-coordinator", "zisk-worker"} {
+				daemon.AddContainer(name, zisk, true)
+			}
+
+			for _, name := range []string{"provoor-zisk-cache-1.4.0-alpha", "provoor-zisk-proving-key-1.4.0-alpha"} {
+				daemon.AddVolume(name, zisk)
+			}
+
+			before := daemon.Snapshot()
+			engine := deploy.NewEngine(slog.New(slog.DiscardHandler), func(context.Context, string) (*docker.Host, error) {
+				return docker.New("", daemon), nil
+			})
+
+			var stderr bytes.Buffer
+
+			cmd := newDownCmd(engine, func(io.Reader) bool { return tc.terminal })
+			cmd.SilenceUsage = true // as under the root command
+			cmd.SetIn(strings.NewReader(tc.input))
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"--config", config, "--volumes", fmt.Sprintf("--force=%t", tc.force)})
+
+			err := cmd.Execute()
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("down = %v, want %q", err, tc.wantErr)
+			}
+
+			want := foreign
+			if tc.wantErr != "" {
+				want = before
+			}
+
+			if got := daemon.Snapshot(); !reflect.DeepEqual(got, want) {
+				t.Errorf("snapshot after down = %v, want %v", got, want)
+			}
+
+			if asked := strings.HasPrefix(stderr.String(), listing); asked != tc.terminal {
+				t.Errorf("down asked %t, want %t, stderr\n%s", asked, tc.terminal, stderr.String())
 			}
 		})
 	}

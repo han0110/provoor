@@ -29,9 +29,14 @@ var _ deploy.Backend = (*Config)(nil)
 func (cfg *Config) Containers() []deploy.Deployed {
 	deployed := make([]deploy.Deployed, 0, 1+len(cfg.Workers))
 
-	deployed = append(deployed, deploy.Deployed{Host: cfg.Coordinator.SSH, Name: coordinatorContainer, Label: deploy.CoordinatorName})
+	deployed = append(deployed, deploy.Deployed{
+		Host: cfg.Coordinator.SSH, Name: coordinatorContainer, Label: deploy.CoordinatorName, Volumes: []string{artifactsVolume(cfg.ZkvmVersion)},
+	})
 	for i, worker := range cfg.Workers {
-		deployed = append(deployed, deploy.Deployed{Host: worker.SSH, Name: workerContainer(deviceID(worker)), Label: deploy.WorkerName(i, worker.GPU)})
+		deployed = append(deployed, deploy.Deployed{
+			Host: worker.SSH, Name: workerContainer(deviceID(worker)), Label: deploy.WorkerName(i, worker.GPU),
+			Volumes: []string{artifactsVolume(cfg.ZkvmVersion), rvrCacheVolume(cfg.ZkvmVersion)},
+		})
 	}
 
 	return deployed

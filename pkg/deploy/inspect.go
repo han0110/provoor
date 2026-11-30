@@ -17,6 +17,8 @@ import (
 	"github.com/han0110/provoor/pkg/docker"
 )
 
+const absentState = "absent"
+
 type listed struct {
 	host    *docker.Host
 	name    string
@@ -79,6 +81,150 @@ func (e *Engine) Logs(ctx context.Context, b Backend, follow, timestamps bool, w
 	return err
 }
 
+// DryRun prints to w a table of what Up would do on each host of b. It refuses what the checks of Up before
+// the facts probe refuse. It makes only read-only daemon calls, so it skips the facts probe, which runs a
+// container.
+func (e *Engine) DryRun(ctx context.Context, b Backend, w io.Writer) error {
+	if err := b.Resolve(ctx); err != nil {
+		return err
+	}
+
+	hosts, err := e.connect(ctx, destinations(b))
+	if err != nil {
+		return err
+	}
+	defer closeAll(hosts)
+
+	deployed := withSidecars(b, sidecarServices(b.Base().Telemetry, e.sidecarStable))
+	rows := make([][]string, len(hosts))
+
+	if err := parallel(ctx, len(hosts), func(ctx context.Context, i int) error {
+		var err error
+
+		rows[i], err = plannedRows(ctx, hosts[i], b.Base(), deployed, len(b.Containers()))
+
+		return err
+	}); err != nil {
+		return err
+	}
+
+	table := tabwriter.NewWriter(w, 10, 1, 3, ' ', 0)
+	fmt.Fprintln(table, "NODE\tKIND\tNAME\tSTATE\tACTION")
+
+	for i, host := range hosts {
+		for _, row := range rows[i] {
+			fmt.Fprintf(table, "%s\t%s\n", docker.HostName(host.SSH), row)
+		}
+	}
+
+	if err := table.Flush(); err != nil {
+		return err
+	}
+
+	e.logger.Info("Dry run skipped the facts probe, so it did not check the GPUs, the CPU count, the free ports, or a changed specification of a running container")
+
+	return nil
+}
+
+// plannedRows returns the rows of host in the order of Up. The first services of deployed are the coordinator
+// and the workers, and the sidecars follow. The setup rule is the one of check.
+func plannedRows(ctx context.Context, host *docker.Host, cfg *Config, deployed []Deployed, services int) ([]string, error) {
+	role := docker.Role(cfg.Zkvm)
+
+	var names, volumes []string
+
+	for _, d := range deployed {
+		if d.Host != host.SSH {
+			continue
+		}
+
+		names = append(names, d.Name)
+		for _, volume := range d.Volumes {
+			if !slices.Contains(volumes, volume) {
+				volumes = append(volumes, volume)
+			}
+		}
+	}
+
+	stale, err := host.Check(ctx, role, names)
+	if err != nil {
+		return nil, err
+	}
+
+	hasImage, err := host.HasImage(ctx, cfg.ImageRef())
+	if err != nil {
+		return nil, err
+	}
+
+	imageState := absentState
+	if hasImage {
+		imageState = "present"
+	}
+
+	rows := []string{"image\t" + cfg.ImageRef() + "\t" + imageState + "\tpull"}
+
+	for _, volume := range volumes {
+		var exists bool
+		if exists, err = host.HasVolume(ctx, role, volume); err != nil {
+			return nil, err
+		}
+
+		state, action := absentState, "create"
+		if exists {
+			state, action = "present", "keep"
+		}
+
+		rows = append(rows, "volume\t"+volume+"\t"+state+"\t"+action)
+	}
+
+	summaries, err := host.Containers(ctx, role, true)
+	if err != nil {
+		return nil, err
+	}
+
+	states := map[string]string{}
+	for i := range summaries {
+		states[strings.TrimPrefix(summaries[i].Names[0], "/")] = summaries[i].State
+	}
+
+	var containers []string
+
+	toCreate, keptWorker := false, false
+
+	for i, d := range deployed {
+		if d.Host != host.SSH {
+			continue
+		}
+
+		state, exists := states[d.Name]
+		kept := exists && !slices.Contains(stale, d.Name)
+		action := "replace"
+
+		switch {
+		case !exists:
+			state, action = absentState, "create"
+		case kept:
+			action = "keep"
+		}
+
+		if i < services {
+			toCreate = toCreate || !kept
+			keptWorker = keptWorker || kept && i > 0 // deployed[0] is the coordinator
+		}
+
+		containers = append(containers, "container\t"+d.Name+"\t"+state+"\t"+action)
+	}
+
+	setup := "skip"
+	if toCreate && !keptWorker {
+		setup = "run"
+	}
+
+	rows = append(rows, "setup\t"+cfg.Zkvm+"\t-\t"+setup)
+
+	return append(rows, containers...), nil
+}
+
 func (e *Engine) list(ctx context.Context, b Backend, all bool) ([]*docker.Host, []listed, error) {
 	ssh, role := []string{""}, docker.Role("")
 
@@ -86,13 +232,7 @@ func (e *Engine) list(ctx context.Context, b Backend, all bool) ([]*docker.Host,
 
 	if b != nil {
 		ssh, role = destinations(b), docker.Role(b.Base().Zkvm)
-
-		deployed = b.Containers()
-
-		sidecars := sidecarServices(b.Base().Telemetry, e.sidecarStable)
-		for i := range sidecars {
-			deployed = append(deployed, Deployed{Host: sidecars[i].Host, Name: sidecars[i].Container.Name, Label: sidecars[i].Label})
-		}
+		deployed = withSidecars(b, sidecarServices(b.Base().Telemetry, e.sidecarStable))
 	}
 
 	hosts, err := e.connect(ctx, ssh)

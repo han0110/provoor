@@ -55,6 +55,11 @@ func artifactsVolume(zkvmVersion string) string {
 	return "provoor-openvm-artifacts-" + zkvmVersion
 }
 
+// A native compile targets the runtime of the release.
+func rvrCacheVolume(zkvmVersion string) string {
+	return "provoor-openvm-rvr-cache-" + zkvmVersion
+}
+
 func artifactsMount(zkvmVersion string, readOnly bool) mount.Mount {
 	return mount.Mount{
 		Type:     mount.TypeVolume,
@@ -231,10 +236,9 @@ func workerSpec(cfg *Config, worker deploy.Worker, proverID int, cpuset, loadout
 			LogConfig:     deploy.Journald(workerContainer(deviceID(worker))),
 			Mounts: []mount.Mount{
 				artifactsMount(cfg.ZkvmVersion, true),
-				// A native compile targets the runtime of the release.
 				{
 					Type:   mount.TypeVolume,
-					Source: "provoor-openvm-rvr-cache-" + cfg.ZkvmVersion,
+					Source: rvrCacheVolume(cfg.ZkvmVersion),
 					Target: rvrCacheDir,
 				},
 			},

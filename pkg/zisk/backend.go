@@ -31,9 +31,14 @@ type resolvedGuest struct {
 func (cfg *Config) Containers() []deploy.Deployed {
 	deployed := make([]deploy.Deployed, 0, 1+len(cfg.Workers))
 
-	deployed = append(deployed, deploy.Deployed{Host: cfg.Coordinator.SSH, Name: coordinatorContainer, Label: deploy.CoordinatorName})
+	deployed = append(deployed, deploy.Deployed{
+		Host: cfg.Coordinator.SSH, Name: coordinatorContainer, Label: deploy.CoordinatorName, Volumes: []string{cacheVolume(cfg.ZkvmVersion)},
+	})
 	for i, worker := range cfg.Workers {
-		deployed = append(deployed, deploy.Deployed{Host: worker.SSH, Name: workerContainer, Label: deploy.WorkerName(i, worker.GPU)})
+		deployed = append(deployed, deploy.Deployed{
+			Host: worker.SSH, Name: workerContainer, Label: deploy.WorkerName(i, worker.GPU),
+			Volumes: []string{provingKeyVolume(cfg.ZkvmVersion), cacheVolume(cfg.ZkvmVersion)},
+		})
 	}
 
 	return deployed

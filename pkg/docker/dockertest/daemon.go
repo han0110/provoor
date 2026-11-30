@@ -40,11 +40,11 @@ var portPattern = regexp.MustCompile(`/dev/tcp/127\.0\.0\.1/(\d+)`)
 type Daemon struct {
 	mu         sync.Mutex
 	id         string
-	calls      int
+	methods    []string
 	failAt     int
 	nextID     int
 	containers map[string]*fakeContainer
-	pulled     map[string]bool
+	pulled     map[string]bool // false marks an image that RemoveImage made absent
 	volumes    map[string]map[string]string
 	execs      map[string]int
 	listening  map[int]bool
@@ -94,7 +94,15 @@ func (d *Daemon) Calls() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	return d.calls
+	return len(d.methods)
+}
+
+// Methods returns the name of the docker.API method of each call so far.
+func (d *Daemon) Methods() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return slices.Clone(d.methods)
 }
 
 // AddContainer adds a container with labels, which runs when running is true.
@@ -109,6 +117,14 @@ func (d *Daemon) AddContainer(name string, labels map[string]string, running boo
 	} else {
 		c.state = container.State{Status: container.StateExited}
 	}
+}
+
+// RemoveImage makes the image ref absent until the next pull. Each other image is present.
+func (d *Daemon) RemoveImage(ref string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.pulled[ref] = false
 }
 
 // AddVolume adds a volume with labels.
@@ -187,10 +203,10 @@ func (d *Daemon) lock() (unlock func()) {
 }
 
 // call fails as a real client fails on a done context.
-func (d *Daemon) call(ctx context.Context) error {
-	d.calls++
-	if d.calls == d.failAt {
-		return fmt.Errorf("injected failure at call %d", d.calls)
+func (d *Daemon) call(ctx context.Context, method string) error {
+	d.methods = append(d.methods, method)
+	if len(d.methods) == d.failAt {
+		return fmt.Errorf("injected failure at call %d", d.failAt)
 	}
 
 	return ctx.Err()
@@ -212,8 +228,8 @@ func (d *Daemon) unlocked(callback func()) {
 	callback()
 }
 
-func (d *Daemon) lookup(ctx context.Context, ref string) (*fakeContainer, error) {
-	if err := d.call(ctx); err != nil {
+func (d *Daemon) lookup(ctx context.Context, method, ref string) (*fakeContainer, error) {
+	if err := d.call(ctx, method); err != nil {
 		return nil, err
 	}
 
@@ -251,21 +267,21 @@ func labelsMatch(args filters.Args, labels map[string]string) bool {
 func (d *Daemon) Close() error {
 	defer d.lock()()
 
-	return d.call(context.Background())
+	return d.call(context.Background(), "Close")
 }
 
 // Info implements docker.API.
 func (d *Daemon) Info(ctx context.Context) (system.Info, error) {
 	defer d.lock()()
 
-	return system.Info{ID: d.id}, d.call(ctx)
+	return system.Info{ID: d.id}, d.call(ctx, "Info")
 }
 
 // ImagePull implements docker.API.
 func (d *Daemon) ImagePull(ctx context.Context, ref string, _ image.PullOptions) (io.ReadCloser, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "ImagePull"); err != nil {
 		return nil, err
 	}
 
@@ -278,12 +294,17 @@ func (d *Daemon) ImagePull(ctx context.Context, ref string, _ image.PullOptions)
 func (d *Daemon) ImageInspect(ctx context.Context, ref string, _ ...client.ImageInspectOption) (image.InspectResponse, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "ImageInspect"); err != nil {
 		return image.InspectResponse{}, err
 	}
 
+	pulled, known := d.pulled[ref]
+	if known && !pulled {
+		return image.InspectResponse{}, fmt.Errorf("no such image %s: %w", ref, errdefs.ErrNotFound)
+	}
+
 	inspect := image.InspectResponse{ID: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(ref)))}
-	if d.pulled[ref] {
+	if pulled {
 		repository, _, _ := strings.Cut(ref, ":")
 		inspect.RepoDigests = []string{fmt.Sprintf("%s@sha256:%x", repository, sha256.Sum256([]byte("manifest "+ref)))}
 	}
@@ -295,7 +316,7 @@ func (d *Daemon) ImageInspect(ctx context.Context, ref string, _ ...client.Image
 func (d *Daemon) ContainerAttach(ctx context.Context, id string, _ container.AttachOptions) (types.HijackedResponse, error) {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerAttach", id)
 	if err != nil {
 		return types.HijackedResponse{}, err
 	}
@@ -327,7 +348,7 @@ func (s *stdinConn) CloseWrite() error {
 func (d *Daemon) ContainerCreate(ctx context.Context, config *container.Config, host *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, name string) (container.CreateResponse, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "ContainerCreate"); err != nil {
 		return container.CreateResponse{}, err
 	}
 
@@ -353,7 +374,7 @@ func (d *Daemon) ContainerCreate(ctx context.Context, config *container.Config, 
 func (d *Daemon) CopyToContainer(ctx context.Context, id, _ string, content io.Reader, _ container.CopyToContainerOptions) error {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "CopyToContainer", id)
 	if err != nil {
 		return err
 	}
@@ -386,7 +407,7 @@ func (d *Daemon) CopyToContainer(ctx context.Context, id, _ string, content io.R
 func (d *Daemon) ContainerStart(ctx context.Context, id string, _ container.StartOptions) error {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerStart", id)
 	if err != nil || c.state.Running {
 		return err
 	}
@@ -423,7 +444,7 @@ func (d *Daemon) ContainerStart(ctx context.Context, id string, _ container.Star
 func (d *Daemon) ContainerStop(ctx context.Context, id string, _ container.StopOptions) error {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerStop", id)
 	if err == nil && c.state.Running {
 		c.stop(137)
 	}
@@ -435,7 +456,7 @@ func (d *Daemon) ContainerStop(ctx context.Context, id string, _ container.StopO
 func (d *Daemon) ContainerRemove(ctx context.Context, id string, options container.RemoveOptions) error {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerRemove", id)
 	if err != nil {
 		return err
 	}
@@ -460,7 +481,7 @@ func (d *Daemon) ContainerRemove(ctx context.Context, id string, options contain
 func (d *Daemon) ContainerInspect(ctx context.Context, id string) (container.InspectResponse, error) {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerInspect", id)
 	if err != nil {
 		return container.InspectResponse{}, err
 	}
@@ -477,7 +498,7 @@ func (d *Daemon) ContainerInspect(ctx context.Context, id string) (container.Ins
 func (d *Daemon) ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "ContainerList"); err != nil {
 		return nil, err
 	}
 
@@ -498,7 +519,7 @@ func (d *Daemon) ContainerList(ctx context.Context, options container.ListOption
 func (d *Daemon) ContainerLogs(ctx context.Context, id string, options container.LogsOptions) (io.ReadCloser, error) {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerLogs", id)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +587,7 @@ func (d *Daemon) ContainerWait(ctx context.Context, id string, _ container.WaitC
 
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerWait", id)
 	if err != nil {
 		errCh <- err
 
@@ -596,7 +617,7 @@ func (d *Daemon) ContainerWait(ctx context.Context, id string, _ container.WaitC
 func (d *Daemon) ContainerExecCreate(ctx context.Context, id string, options container.ExecOptions) (container.ExecCreateResponse, error) {
 	defer d.lock()()
 
-	c, err := d.lookup(ctx, id)
+	c, err := d.lookup(ctx, "ContainerExecCreate", id)
 	if err != nil {
 		return container.ExecCreateResponse{}, err
 	}
@@ -622,16 +643,20 @@ func (d *Daemon) ContainerExecCreate(ctx context.Context, id string, options con
 
 // ContainerExecStart implements docker.API.
 func (d *Daemon) ContainerExecStart(ctx context.Context, execID string, _ container.ExecStartOptions) error {
-	_, err := d.ContainerExecInspect(ctx, execID)
+	_, err := d.exec(ctx, "ContainerExecStart", execID)
 
 	return err
 }
 
 // ContainerExecInspect implements docker.API.
 func (d *Daemon) ContainerExecInspect(ctx context.Context, execID string) (container.ExecInspect, error) {
+	return d.exec(ctx, "ContainerExecInspect", execID)
+}
+
+func (d *Daemon) exec(ctx context.Context, method, execID string) (container.ExecInspect, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, method); err != nil {
 		return container.ExecInspect{}, err
 	}
 
@@ -647,7 +672,7 @@ func (d *Daemon) ContainerExecInspect(ctx context.Context, execID string) (conta
 func (d *Daemon) VolumeCreate(ctx context.Context, options volume.CreateOptions) (volume.Volume, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "VolumeCreate"); err != nil {
 		return volume.Volume{}, err
 	}
 
@@ -662,7 +687,7 @@ func (d *Daemon) VolumeCreate(ctx context.Context, options volume.CreateOptions)
 func (d *Daemon) VolumeInspect(ctx context.Context, name string) (volume.Volume, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "VolumeInspect"); err != nil {
 		return volume.Volume{}, err
 	}
 
@@ -678,7 +703,7 @@ func (d *Daemon) VolumeInspect(ctx context.Context, name string) (volume.Volume,
 func (d *Daemon) VolumeList(ctx context.Context, options volume.ListOptions) (volume.ListResponse, error) {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "VolumeList"); err != nil {
 		return volume.ListResponse{}, err
 	}
 
@@ -697,7 +722,7 @@ func (d *Daemon) VolumeList(ctx context.Context, options volume.ListOptions) (vo
 func (d *Daemon) VolumeRemove(ctx context.Context, name string, _ bool) error {
 	defer d.lock()()
 
-	if err := d.call(ctx); err != nil {
+	if err := d.call(ctx, "VolumeRemove"); err != nil {
 		return err
 	}
 

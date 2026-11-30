@@ -357,20 +357,40 @@ func (h *Host) Containers(ctx context.Context, role Role, all bool) ([]container
 	return summaries, nil
 }
 
+// HasImage reports whether the image ref is on the host.
+func (h *Host) HasImage(ctx context.Context, ref string) (bool, error) {
+	_, err := h.api.ImageInspect(ctx, ref)
+	switch {
+	case errdefs.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("inspecting image %s on %s: %w", ref, HostName(h.SSH), err)
+	}
+
+	return true, nil
+}
+
+// HasVolume reports whether the volume name exists. It refuses a volume of that name that role does not own.
+func (h *Host) HasVolume(ctx context.Context, role Role, name string) (bool, error) {
+	existing, err := h.api.VolumeInspect(ctx, name)
+	switch {
+	case errdefs.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("inspecting volume %s on %s: %w", name, HostName(h.SSH), err)
+	case !Owns(role, existing.Labels, name):
+		return false, h.refuse("volume", name, existing.Labels)
+	}
+
+	return true, nil
+}
+
 // EnsureVolume creates the volume with the label of role, or keeps it when role owns it.
 // It refuses a volume of the same name that role does not own.
 func (h *Host) EnsureVolume(ctx context.Context, role Role, name string) error {
-	existing, err := h.api.VolumeInspect(ctx, name)
-	if err == nil {
-		if !Owns(role, existing.Labels, name) {
-			return h.refuse("volume", name, existing.Labels)
-		}
-
-		return nil
-	}
-
-	if !errdefs.IsNotFound(err) {
-		return fmt.Errorf("inspecting volume %s on %s: %w", name, HostName(h.SSH), err)
+	exists, err := h.HasVolume(ctx, role, name)
+	if exists || err != nil {
+		return err
 	}
 	// The create succeeds on a volume that appeared after the inspect.
 	made, err := h.api.VolumeCreate(ctx, volume.CreateOptions{Name: name, Labels: map[string]string{Label: string(role)}})

@@ -5,4 +5,5 @@ Usage:
 
 Flags:
       --config string   cluster configuration file
+      --dry-run         print what up would do on each host and change nothing
   -h, --help            help for up

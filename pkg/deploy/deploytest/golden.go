@@ -7,9 +7,12 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/docker/docker/api/types/mount"
 
 	"github.com/han0110/provoor/pkg/deploy"
 	"github.com/han0110/provoor/pkg/docker"
@@ -76,7 +79,7 @@ func Golden(t *testing.T, path string, value any) {
 }
 
 // ServicesGolden checks the services of each example of zkvm against its golden file
-// and the containers of the configuration against the services.
+// and the containers of the configuration with their named volumes against the services.
 func ServicesGolden[B deploy.Backend](t *testing.T, zkvm string, load func(string) (B, error), resolve func(B) B) {
 	t.Helper()
 
@@ -103,9 +106,14 @@ func ServicesGolden[B deploy.Backend](t *testing.T, zkvm string, load func(strin
 			deployed := make([]deploy.Deployed, len(services))
 			for i := range services {
 				deployed[i] = deploy.Deployed{Host: services[i].Host, Name: services[i].Container.Name, Label: services[i].Label}
+				for _, m := range services[i].Container.HostConfig.Mounts {
+					if m.Type == mount.TypeVolume && m.Source != "" {
+						deployed[i].Volumes = append(deployed[i].Volumes, m.Source)
+					}
+				}
 			}
 
-			if got := cfg.Containers(); !slices.Equal(got, deployed) {
+			if got := cfg.Containers(); !reflect.DeepEqual(got, deployed) {
 				t.Errorf("Containers = %+v, want the services %+v", got, deployed)
 			}
 		})

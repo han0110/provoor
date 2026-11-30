@@ -30,8 +30,12 @@ type Service struct {
 	Timeout   time.Duration
 }
 
-// Deployed names one container of the cluster. Label is the name in the log and the dump files.
-type Deployed struct{ Host, Name, Label string }
+// Deployed names one container of the cluster. Label is the name in the log and the dump files, and Volumes
+// are the named volumes that the container mounts.
+type Deployed struct {
+	Host, Name, Label string
+	Volumes           []string
+}
 
 // Backend is one zkVM. Each method but Resolve, Prepare, and Services reads the configuration alone.
 type Backend interface {
@@ -158,12 +162,8 @@ func (e *Engine) connect(ctx context.Context, destinations []string) ([]*docker.
 // a name of the cluster or with a container of another cluster.
 func (e *Engine) pullAndCheck(ctx context.Context, hosts []*docker.Host, b Backend, sidecars []Service) ([][]string, error) {
 	names := map[string][]string{}
-	for _, deployed := range b.Containers() {
+	for _, deployed := range withSidecars(b, sidecars) {
 		names[deployed.Host] = append(names[deployed.Host], deployed.Name)
-	}
-
-	for i := range sidecars {
-		names[sidecars[i].Host] = append(names[sidecars[i].Host], sidecars[i].Container.Name)
 	}
 
 	cfg := b.Base()
@@ -393,6 +393,28 @@ func (e *Engine) Down(ctx context.Context, b Backend, volumes bool) error {
 	return nil
 }
 
+// Volumes lists the cache volumes that Down with volumes removes, by the SSH destination of each host.
+func (e *Engine) Volumes(ctx context.Context, b Backend) (map[string][]string, error) {
+	role := docker.Role(b.Base().Zkvm)
+	volumes := map[string][]string{}
+
+	for _, ssh := range destinations(b) {
+		host, err := e.dial(ctx, ssh)
+		if err != nil {
+			return nil, err
+		}
+
+		volumes[ssh], err = host.Volumes(ctx, role)
+		_ = host.Close()
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return volumes, nil
+}
+
 func (e *Engine) down(ctx context.Context, ssh string, role docker.Role, volumes bool) error {
 	host, err := e.dial(ctx, ssh)
 	if err != nil {
@@ -478,6 +500,16 @@ func destinations(b Backend) []string {
 	}
 
 	return distinct
+}
+
+// withSidecars returns the containers of b, then the sidecars.
+func withSidecars(b Backend, sidecars []Service) []Deployed {
+	deployed := b.Containers()
+	for i := range sidecars {
+		deployed = append(deployed, Deployed{Host: sidecars[i].Host, Name: sidecars[i].Container.Name, Label: sidecars[i].Label})
+	}
+
+	return deployed
 }
 
 func byDestination(hosts []*docker.Host) map[string]*docker.Host {

@@ -7,7 +7,10 @@
 - If a configuration change alters a container, `up` stops with an error. Run `down` first to apply the change.
 - A failed or interrupted `up` removes the containers that it created and keeps the volumes.
 - `up` refuses two SSH destinations that reach one Docker daemon.
+- `up --dry-run` runs the checks of `up` that read the hosts and prints a table on stdout. The table shows the image, the cache volumes, the setup, and each container of each host, with the action of `up`. It changes nothing on a host.
+- The dry run does not start the facts container. Thus it does not check the GPUs, the CPU count, the free ports, or a changed specification of a running container.
 - `down` removes each container. It keeps the cache volumes and the journald logs, so the next `up` is fast. `down --volumes` also removes the cache volumes.
+- `down --volumes` lists the volumes of each host and asks before it removes a container. Only `y` or `yes` continues. `--force` (`-f`) removes them without the question, which is necessary when stdin is not a terminal.
 - provoor changes or removes only containers and volumes with the label `provoor`. An unlabeled resource with a provoor name stops the command with an error.
 
 The zkVM documents ([ZisK](zkvm/zisk.md#up-and-down), [OpenVM](zkvm/openvm.md#up-and-down)) list each step of `up` and `down`.
