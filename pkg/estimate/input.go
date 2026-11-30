@@ -222,6 +222,7 @@ func eestSourceConfig(info *executor.EESTSourceInfo) *config.EESTFixturesSource 
 		GitHubRepo:            info.GitHubRepo,
 		GitHubRelease:         info.GitHubRelease,
 		FixturesURL:           fixturesURL,
+		FixturesURLParts:      info.FixturesURLParts,
 		FixturesSubdir:        info.FixturesSubdir,
 		R2BucketURL:           info.R2BucketURL,
 		R2BucketStartingBlock: info.R2BucketStartingBlock,
