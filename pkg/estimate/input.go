@@ -213,15 +213,11 @@ func discardLogger() *logrus.Logger {
 
 // Only the remote modes of a fixtures source can prepare again on this host.
 func eestSourceConfig(info *executor.EESTSourceInfo) *config.EESTFixturesSource {
-	var fixturesURL []string
-	if info.FixturesURL != "" {
-		fixturesURL = strings.Split(info.FixturesURL, ",")
-	}
-
 	return &config.EESTFixturesSource{
 		GitHubRepo:            info.GitHubRepo,
 		GitHubRelease:         info.GitHubRelease,
-		FixturesURL:           fixturesURL,
+		FixturesURL:           info.FixturesURL,
+		FixturesURLs:          info.FixturesURLs,
 		FixturesURLParts:      info.FixturesURLParts,
 		FixturesSubdir:        info.FixturesSubdir,
 		R2BucketURL:           info.R2BucketURL,
