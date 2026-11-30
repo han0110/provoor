@@ -1,0 +1,10 @@
+Stops and removes the proving cluster containers
+
+Usage:
+  provoor down [flags]
+
+Flags:
+      --config string   cluster configuration file
+  -f, --force           skip confirmation prompt
+  -h, --help            help for down
+      --volumes         remove the cache volumes too

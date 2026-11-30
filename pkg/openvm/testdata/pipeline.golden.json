@@ -1,0 +1,22 @@
+[
+  "label 0 Execute Preflight",
+  "label 1 Postflight",
+  "label 2 Trace Gen",
+  "label 3 Main Trace Commit",
+  "label 4 LogUp GKR",
+  "label 5 Sumcheck Round 0",
+  "label 6 Sumcheck MLE Rounds",
+  "label 7 Openings",
+  "label 8 Network Transport",
+  "node2 worker_5 | Segment #7 | Fast Forward | 0+50 []",
+  "node1 worker_0 | Segment #24 | Metered Execution | 40+300 []",
+  "node2 worker_5 | Segment #7 | Segment | 50+250 [[8 5]]",
+  "node2 worker_5 | Segment #12 | Metered Execution | 500+150 []",
+  "node1 worker_0 | Segment #24 | Fast Forward | 540+40 []",
+  "node1 worker_0 | Segment #24 | Segment | 580+1120 [[0 30] [1 60] [2 40] [3 90] [4 270] [5 280] [6 50] [7 250] [8 20]]",
+  "node2 worker_5 | Segment #12 | Segment | 700+220 [[8 20]]",
+  "node2 worker_5 | Leaf Aggregation 24-27 | Leaf Aggregation | 2150+350 [[2 20] [8 30]]",
+  "node1 worker_0 | Internal Aggregation L2 0-229 | Internal Aggregation | 3100+650 [[2 80] [8 20]]",
+  "node1 worker_0 | Internal Aggregation L2 0-229 | Wrap | 3750+250 [[2 35] [7 90]]",
+  "node1 worker_0 | Segment #30 | Segment | 5000+1200 []"
+]

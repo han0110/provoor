@@ -1,0 +1,9 @@
+Lists the containers provoor deployed
+
+Usage:
+  provoor ps [flags]
+
+Flags:
+  -a, --all             list the stopped containers too
+      --config string   cluster configuration file, by default the local daemon
+  -h, --help            help for ps

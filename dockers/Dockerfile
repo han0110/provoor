@@ -1,23 +1,23 @@
 # VERIFIER_LIB selects where libere_verifier_c comes from. release downloads
 # the pinned ere asset and local takes the library already in
-# internal/ereverifier/lib.
+# pkg/ereverifier/lib.
 ARG VERIFIER_LIB=release
 
-FROM golang:1.24-bookworm AS verifier-release
+FROM golang:1.26-bookworm AS verifier-release
 
 WORKDIR /src
 
 COPY scripts/ scripts/
 RUN scripts/fetch-verifier.sh
 
-FROM golang:1.24-bookworm AS verifier-local
+FROM golang:1.26-bookworm AS verifier-local
 
 WORKDIR /src
-COPY internal/ereverifier/lib/ internal/ereverifier/lib/
+COPY pkg/ereverifier/lib/ pkg/ereverifier/lib/
 
 FROM verifier-${VERIFIER_LIB} AS verifier
 
-FROM golang:1.24-bookworm AS build
+FROM golang:1.26-bookworm AS build
 
 ARG VERSION=dev
 
@@ -30,12 +30,12 @@ COPY benchmarkoor/go.mod benchmarkoor/
 RUN go mod download
 
 COPY cmd/ cmd/
-COPY internal/ internal/
+COPY pkg/ pkg/
 COPY benchmarkoor/pkg/ benchmarkoor/pkg/
 # COPY merges into an existing directory, so a library the context carries is
 # removed before the selected one lands.
-RUN rm -rf internal/ereverifier/lib
-COPY --from=verifier /src/internal/ereverifier/lib/ internal/ereverifier/lib/
+RUN rm -rf pkg/ereverifier/lib
+COPY --from=verifier /src/pkg/ereverifier/lib/ pkg/ereverifier/lib/
 
 RUN CGO_ENABLED=1 go build -ldflags "-X main.version=${VERSION}" -o /provoor ./cmd/provoor
 

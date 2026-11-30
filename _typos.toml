@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["go.mod", "go.sum"]
+
+# An estimate test holds a benchmarkoor test name that is cut to "storag".
+[default.extend-words]
+storag = "storag"

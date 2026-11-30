@@ -1,0 +1,21 @@
+Deploys zkVM proving clusters and forwards benchmark requests to them
+
+Usage:
+  provoor [command]
+
+Available Commands:
+  completion  Generate the autocompletion script for the specified shell
+  down        Stops and removes the proving cluster containers
+  estimate    Estimates the proving cost of every test of a benchmark run or of a benchmarkoor configuration
+  help        Help about any command
+  logs        Prints the logs of the deployed cluster containers
+  profile     Profiles the proving cost per guest call stack of every test of a benchmark run or of a benchmarkoor configuration
+  ps          Lists the containers provoor deployed
+  serve       Forwards benchmark requests to the proving cluster over JSON-RPC
+  up          Deploys the proving cluster and blocks until it is ready
+
+Flags:
+  -h, --help      help for provoor
+  -v, --version   version for provoor
+
+Use "provoor [command] --help" for more information about a command.

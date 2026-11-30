@@ -1,0 +1,9 @@
+Deploys the proving cluster and blocks until it is ready
+
+Usage:
+  provoor up [flags]
+
+Flags:
+      --config string   cluster configuration file
+      --dry-run         print what up would do on each host and change nothing
+  -h, --help            help for up

@@ -1,0 +1,7 @@
+Prints as JSON whether the zkvm labels of a run map to an image, and its test, failure, pending, and missing test file counts of the estimate
+
+Usage:
+  provoor estimate status <run-dir> [flags]
+
+Flags:
+  -h, --help   help for status

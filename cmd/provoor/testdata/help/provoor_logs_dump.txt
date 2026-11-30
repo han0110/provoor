@@ -1,0 +1,10 @@
+Writes the journal of the coordinator and every worker for a run's time window into the run directory
+
+Usage:
+  provoor logs dump [flags]
+
+Flags:
+      --config string   cluster configuration file
+  -h, --help            help for dump
+      --run string      benchmark run directory, which names the time window
+      --sudo            run journalctl under sudo -n on the remote hosts

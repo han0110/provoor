@@ -12,4 +12,4 @@ examples/*.yaml
 !examples/*.example.yaml
 
 # The verifier library is a release asset scripts/fetch-verifier.sh downloads.
-internal/ereverifier/lib/
+pkg/ereverifier/lib/

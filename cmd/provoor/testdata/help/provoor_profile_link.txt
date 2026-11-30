@@ -1,0 +1,7 @@
+Renames a profile and its estimate to the id of a run with the same suite and guest ELF, so the UI links them
+
+Usage:
+  provoor profile link <run-dir> <profile-dir> [flags]
+
+Flags:
+  -h, --help   help for link

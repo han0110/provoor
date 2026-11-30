@@ -1,6 +1,6 @@
 # The supervisor stage copies only its own package, so it downloads no module
 # and links no verifier.
-FROM golang:1.24.5 AS supervisor
+FROM golang:1.26.11 AS supervisor
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/zisk-supervisor ./cmd/zisk-supervisor
