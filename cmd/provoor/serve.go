@@ -14,9 +14,9 @@ import (
 	"github.com/han0110/provoor/pkg/serve"
 )
 
-// The server stop includes the cancel of the job in flight and must end within the 60 s that benchmarkoor
-// waits after SIGTERM.
-const shutdownTimeout = 30 * time.Second
+// The server stop includes the cancel of the job in flight. It must end before benchmarkoor removes the
+// container, 30 s after SIGTERM.
+const shutdownTimeout = 20 * time.Second
 
 type serveFlags struct {
 	zkvm                string
