@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/han0110/provoor/compare/v0.14.1...v0.20.0) (2026-12-02)
+
+
+### Features
+
+* harden CI and follow golang convention and use the ere-guests v0.20.2 guests ([#68](https://github.com/han0110/provoor/issues/68)) ([ca91abc](https://github.com/han0110/provoor/commit/ca91abc4d874f79e5d86b1b72e9391fd9bb6b76d))
+
 ## [0.14.1](https://github.com/han0110/provoor/compare/v0.14.0...v0.14.1) (2026-11-19)
 
 
