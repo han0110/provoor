@@ -36,6 +36,8 @@ const (
 	maxRequestBytes = 257 << 20
 	// maxPreallocatedBytes caps the buffer that a claimed content length allocates before the body arrives.
 	maxPreallocatedBytes = 64 << 20
+	// maxFailedWarmups failed re-warms in a row end the run, so a cluster that stays down cannot fail each later test.
+	maxFailedWarmups = 3
 )
 
 type request struct {
@@ -223,6 +225,8 @@ func (s *Server) handleProve(ctx context.Context, params []provePayload) (any, *
 		return nil, &rpcError{Code: codeServerError, Message: err.Error()}
 	}
 
+	s.failedWarmups = 0
+
 	logger.Info("proved",
 		slog.Duration("proving_time", outcome.ProvingTime.Round(time.Millisecond)),
 		slog.Duration("ready_wait", outcome.ReadyWait.Round(time.Millisecond)),
@@ -265,8 +269,21 @@ func (s *Server) handleClusterError(ctx context.Context, logger *slog.Logger, bl
 	if warmupErr := s.warmup(ctx); warmupErr != nil {
 		logger.Error("warming the cluster again failed", slog.Any("error", warmupErr))
 
+		// A client that went away or a shutdown during the re-warm says nothing about the cluster's health.
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.failedWarmups++
+		if s.failedWarmups == maxFailedWarmups {
+			s.fail(fmt.Errorf("%d re-warms failed in a row: %w", maxFailedWarmups, warmupErr))
+			s.cancel()
+		}
+
 		return
 	}
+
+	s.failedWarmups = 0
 
 	logger.Info("warmed the cluster again", slog.Duration("duration", time.Since(started).Round(time.Second)))
 }
