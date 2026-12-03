@@ -435,6 +435,67 @@ func TestProveClusterErrorFailsRun(t *testing.T) {
 	}
 }
 
+// A cluster that fails maxFailedWarmups re-warms in a row ends the run under fail-test too, so a stuck cluster
+// cannot fail each later test at the proof timeout.
+func TestFailedWarmupsInARowFailRun(t *testing.T) {
+	errDown := errors.New("down")
+	server, _ := newServer(&fakeProver{err: errDown}, &bytes.Buffer{}, testConfig)
+
+	for call := 1; call <= maxFailedWarmups; call++ {
+		if resp := post(t, server, proveRequest([]byte{1})); rpcCode(resp) != float64(codeServerError) {
+			t.Fatalf("call %d answered %v, want a server error", call, resp)
+		}
+
+		select {
+		case err := <-server.Failed():
+			if call < maxFailedWarmups || !errors.Is(err, errDown) {
+				t.Fatalf("call %d failed the run with %v", call, err)
+			}
+		default:
+			if call == maxFailedWarmups {
+				t.Fatal("the server did not fail")
+			}
+		}
+	}
+}
+
+// proverFunc proves with a function, for a test that needs another answer for each input.
+type proverFunc func(ctx context.Context, input []byte) (*prove.Outcome, error)
+
+func (f proverFunc) Prove(ctx context.Context, input []byte, _ time.Duration, _ func(string)) (*prove.Outcome, error) {
+	return f(ctx, input)
+}
+
+// Only a re-warm that the cluster fails counts, and a proved block ends the streak.
+func TestFailedWarmupStreak(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	canceled := proverFunc(func(_ context.Context, input []byte) (*prove.Outcome, error) {
+		if bytes.Equal(input, warmupInput) {
+			cancel()
+		}
+
+		return nil, errors.New("down")
+	})
+
+	server, _ := newServer(canceled, &bytes.Buffer{}, testConfig)
+	server.failedWarmups = maxFailedWarmups - 1
+	server.handleRPC(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader(proveRequest([]byte{1}))).WithContext(ctx))
+
+	select {
+	case err := <-server.Failed():
+		t.Errorf("a canceled re-warm failed the run with %v", err)
+	default:
+	}
+
+	server, _ = newServer(&fakeProver{publicValues: commitment([]byte{1})}, &bytes.Buffer{}, testConfig)
+	server.failedWarmups = maxFailedWarmups - 1
+	post(t, server, proveRequest([]byte{1}))
+
+	if server.failedWarmups != 0 {
+		t.Errorf("failedWarmups = %d after a proved block, want 0", server.failedWarmups)
+	}
+}
+
 // A request that waits for the proof lock under fail-run must not prove after the failure.
 func TestFailRunDropsQueuedRequest(t *testing.T) {
 	prover := &fakeProver{err: errors.New("down")}

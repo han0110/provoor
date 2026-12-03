@@ -77,6 +77,8 @@ type Server struct {
 
 	// proofMu serializes proofs, so two callers cannot put two jobs on one cluster.
 	proofMu sync.Mutex
+	// failedWarmups counts the failed re-warms in a row. proofMu guards it.
+	failedWarmups int
 
 	httpServer *http.Server
 	cancel     context.CancelFunc
@@ -136,8 +138,8 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Failed returns a channel that receives the error that ends the server early, a serve error or a cluster
-// failure under OnClusterErrorFailRun.
+// Failed returns a channel that receives the error that ends the server early, a serve error, a cluster
+// failure under OnClusterErrorFailRun, or maxFailedWarmups failed re-warms in a row.
 func (s *Server) Failed() <-chan error {
 	return s.failed
 }

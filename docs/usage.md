@@ -58,6 +58,7 @@ Run `scripts/benchmarkoor.sh run` on the coordinator host, so the stateless inpu
 - `up` and `serve` check the key derived from the ELF against the configured one at startup. A mismatch stops both before the first measured proof.
 - The benchmarkoor fork reads `statelessInputBytes` and `statelessOutputBytes` of the EEST fixture as the input and the expected output.
 - After a failed proof the forwarder proves the warmup block again, so the next test starts on a recovered cluster.
+- If this warmup fails three times in a row, the forwarder exits with 1, also under `fail-test`.
 - The forwarder cancels the cluster job on a timeout, a client disconnect, and a shutdown.
 
 ## Estimate and profile cost
