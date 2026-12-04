@@ -10,6 +10,9 @@ guests:
 workers:
   - { gpu: { device_ids: [0] } }
 
+config:
+  minimal_memory: true
+
 telemetry:
   sidecars:
     - kind: dcgm-exporter

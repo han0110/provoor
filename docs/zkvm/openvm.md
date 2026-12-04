@@ -7,6 +7,7 @@
 | Example file                             | Hosts and GPUs                                                                | zkVM version    |
 | ---------------------------------------- | ----------------------------------------------------------------------------- | --------------- |
 | `examples/openvm-4x4.example.yaml`       | four hosts with four GPUs each, one worker per GPU, the coordinator on node 1 | `2.1.0-preview` |
+| `examples/openvm-2x4.example.yaml`       | nodes 1 and 2 with four GPUs each, the coordinator on node 1                  | `2.1.0-preview` |
 | `examples/openvm-1x1-local.example.yaml` | GPU 0 of the local Docker daemon, which also runs the coordinator             | `2.1.0-preview` |
 
 ## Up and down

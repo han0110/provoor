@@ -45,7 +45,7 @@ RUN curl -fSL "https://github.com/0xPolygonHermez/zisk/releases/download/v${ZISK
     && rm /tmp/zisk.tar.gz \
     && chmod +x /root/.zisk/bin/*
 
-# Overlay of the worker and the coordinator from han0110/zisk fab2c486.
+# Overlay of the worker and the coordinator from han0110/zisk a5e6dd67.
 RUN curl -fSL "https://github.com/han0110/zisk/releases/download/test-a5e6dd67e6aedc4ea6f81016f733232ce79f0793/cargo_zisk_linux_amd64.tar.gz" -o /tmp/zisk-patched.tar.gz \
     && tar --no-same-owner -xzf /tmp/zisk-patched.tar.gz -C /root/.zisk ./bin/zisk-worker-gpu ./bin/zisk-coordinator \
     && rm /tmp/zisk-patched.tar.gz \
