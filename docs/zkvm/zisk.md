@@ -7,7 +7,10 @@
 | Example file                           | Hosts and GPUs                                                                 | zkVM version  |
 | -------------------------------------- | ------------------------------------------------------------------------------ | ------------- |
 | `examples/zisk-4x4.example.yaml`       | four hosts with four GPUs each, one worker per host, the coordinator on node 1 | `1.4.0-alpha` |
+| `examples/zisk-2x4.example.yaml`       | nodes 1 and 2 with four GPUs each, the coordinator on node 1                   | `1.4.0-alpha` |
 | `examples/zisk-1x1-local.example.yaml` | GPU 0 of the local Docker daemon, which also runs the coordinator              | `1.4.0-alpha` |
+
+Each example sets `config.minimal_memory: true`, which lowers the heap of a worker.
 
 ## Up and down
 
@@ -30,7 +33,7 @@
 ## Image
 
 - `dockers/zkvm/Dockerfile.zisk` installs the `cargo_zisk_linux_amd64` release archive of ZisK under `/root/.zisk`.
-- It overlays `zisk-worker-gpu` and `zisk-coordinator` from han0110/zisk `fab2c486`, which serves the health endpoint and reports the per task timings.
+- It overlays `zisk-worker-gpu` and `zisk-coordinator` from han0110/zisk `a5e6dd67`, which serves the health endpoint and reports the per task timings.
 - It builds `zisk-supervisor` from `cmd/zisk-supervisor`.
 
 ## Ports

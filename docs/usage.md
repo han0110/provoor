@@ -32,9 +32,9 @@ Older provoor versions create volumes without the `provoor-` prefix and OpenVM d
 ## Inspect a cluster
 
 ```sh
-scripts/provoor.sh ps --config examples/<zkvm>-4x4.example.yaml
-scripts/provoor.sh logs --config examples/<zkvm>-4x4.example.yaml --follow
-./provoor logs dump --config examples/<zkvm>-4x4.example.yaml --run provoor-runs/results/runs/<run_id>
+scripts/provoor.sh ps --config examples/<zkvm>-2x4.example.yaml
+scripts/provoor.sh logs --config examples/<zkvm>-2x4.example.yaml --follow
+./provoor logs dump --config examples/<zkvm>-2x4.example.yaml --run provoor-runs/results/runs/<run_id>
 ```
 
 `logs dump` writes the coordinator and worker logs of a run's time window into the run directory. It reads the journal of each host as the SSH user, so that user needs the `adm` or `systemd-journal` group, or passwordless sudo with `--sudo`.

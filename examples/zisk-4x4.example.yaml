@@ -21,6 +21,9 @@ workers:
   - { ssh: "${NODE3_SSH}", gpu: { device_ids: [0, 1, 2, 3] } }
   - { ssh: "${NODE4_SSH}", gpu: { device_ids: [0, 1, 2, 3] } }
 
+config:
+  minimal_memory: true
+
 telemetry:
   sidecars:
     - ssh: ${NODE1_SSH}

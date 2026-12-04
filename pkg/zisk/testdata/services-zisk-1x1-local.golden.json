@@ -128,7 +128,8 @@
           "10",
           "--gpu",
           "--proving-key",
-          "/root/.zisk/provingKey"
+          "/root/.zisk/provingKey",
+          "--minimal-memory"
         ],
         "Entrypoint": [
           "mpirun"

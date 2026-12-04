@@ -51,12 +51,12 @@ git clone --recursive https://github.com/han0110/provoor.git && cd provoor
 make build
 scripts/build.sh benchmarkoor
 cp .env.example .env   # fill in the rig hosts
-scripts/provoor.sh up --config examples/<zkvm>-4x4.example.yaml
+scripts/provoor.sh up --config examples/<zkvm>-2x4.example.yaml
 scripts/benchmarkoor.sh run --config benchmarkoor/examples/provoor/<zkvm>-eest-v21.0.7-30M.example.yaml
-scripts/provoor.sh down --config examples/<zkvm>-4x4.example.yaml
+scripts/provoor.sh down --config examples/<zkvm>-2x4.example.yaml
 ```
 
-`<zkvm>-4x4` deploys four hosts with four GPUs each. `<zkvm>-1x1-local` deploys one GPU on the local Docker daemon and needs no `.env`.
+`<zkvm>-2x4` deploys nodes 1 and 2 with four GPUs each, and the run examples read the metrics of these two nodes. `<zkvm>-1x1-local` deploys one GPU on the local Docker daemon and needs no `.env`.
 
 The cluster and forwarder ports have no authentication, so keep the hosts on a private network.
 
