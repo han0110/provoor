@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/han0110/provoor/compare/v0.20.1...v0.21.0) (2026-12-05)
+
+
+### Features
+
+* update OpenVM to v2.x.0-preview.2 ([#76](https://github.com/han0110/provoor/issues/76)) ([4f5a278](https://github.com/han0110/provoor/commit/4f5a278513c231a05b46f391f844558b11ed9726))
+
 ## [0.20.1](https://github.com/han0110/provoor/compare/v0.20.0...v0.20.1) (2026-12-03)
 
 
