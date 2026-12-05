@@ -19,26 +19,32 @@ import (
 	"github.com/han0110/provoor/pkg/docker/dockertest"
 )
 
-const testImage = "ghcr.io/eth-act/ere/ere-server-zisk:0.20.2"
+const (
+	testImage = "ghcr.io/eth-act/ere/ere-server-zisk:0.20.2"
+	openvm    = "openvm"
+	zisk      = "zisk"
+)
 
+// An empty want is an error.
 func TestTag(t *testing.T) {
-	const zisk = "zisk"
-
-	// An empty tag is an error.
-	for _, tc := range []struct{ zkvm, version, estimate, profile string }{
-		{"openvm", "v2.1.0-preview", "0.19.4", "0.19.4"},
-		{zisk, "v1.2.0-alpha", "0.18.0", ""},
-		{zisk, "v1.3.0-alpha", "77e2aae", ""},
-		{zisk, "v1.4.0-alpha", "0.20.2", "0.20.2"},
-		{zisk, "v1.5.0-alpha", "", ""},
-		{zisk, "1.4.0-alpha", "", ""},
-		{"sp1", "v5.2.1", "", ""},
+	for _, tc := range []struct {
+		zkvm, zkvmVersion string
+		withProfile       bool
+		want              string
+	}{
+		{openvm, "v2.1.0-preview", true, "0.19.4"},
+		{openvm, "v2.x.0-preview.2", true, "87484e2"},
+		{zisk, "v1.2.0-alpha", false, "0.18.0"},
+		{zisk, "v1.2.0-alpha", true, ""},
+		{zisk, "v1.3.0-alpha", false, "77e2aae"},
+		{zisk, "v1.3.0-alpha", true, ""},
+		{zisk, "v1.4.0-alpha", true, "0.20.2"},
+		{zisk, "v1.5.0-alpha", false, ""},
+		{zisk, "1.4.0-alpha", false, ""},
+		{"sp1", "v5.2.1", false, ""},
 	} {
-		for profile, want := range map[bool]string{false: tc.estimate, true: tc.profile} {
-			got, err := Tag(tc.zkvm, tc.version, profile)
-			if got != want || (err != nil) != (want == "") {
-				t.Errorf("Tag(%s, %s, %t) = %q, %v, want %q", tc.zkvm, tc.version, profile, got, err, want)
-			}
+		if got, err := Tag(tc.zkvm, tc.zkvmVersion, tc.withProfile); got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("Tag(%s, %s, %t) = %q, %v, want %q", tc.zkvm, tc.zkvmVersion, tc.withProfile, got, err, tc.want)
 		}
 	}
 }

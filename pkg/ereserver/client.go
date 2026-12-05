@@ -27,10 +27,12 @@ const (
 
 // ereVersions maps a zkVM and its version to the tag of the ere-server image that proves it.
 var ereVersions = map[string]map[string]string{
-	"openvm": {"v2.1.0-preview": "0.19.4"},
+	"openvm": {
+		"v2.1.0-preview":   "0.19.4",
+		"v2.x.0-preview.2": "87484e2",
+	},
 	"zisk": {
 		"v1.2.0-alpha": "0.18.0",
-		// 77e2aae is an ere revision with no release.
 		"v1.3.0-alpha": "77e2aae",
 		"v1.3.1-alpha": "0.19.2",
 		"v1.3.2-alpha": "0.19.4",
@@ -38,23 +40,17 @@ var ereVersions = map[string]map[string]string{
 	},
 }
 
+// ereTagsWithoutProfile holds the tags older than ere v0.19.1, the first release with the Profile RPC.
+var ereTagsWithoutProfile = []string{"0.18.0", "77e2aae"}
+
 // Tag returns the ere-server image tag of a zkVM version. With withProfile, the tag must serve the Profile RPC.
 func Tag(zkvm, zkvmVersion string, withProfile bool) (string, error) {
 	tag, ok := ereVersions[zkvm][zkvmVersion]
-	if !ok || withProfile && !hasProfile(tag) {
+	if !ok || withProfile && slices.Contains(ereTagsWithoutProfile, tag) {
 		return "", fmt.Errorf("no ere-server image is mapped to zkvm %q version %q", zkvm, zkvmVersion)
 	}
 
 	return tag, nil
-}
-
-// The Profile RPC starts at ere v0.19.1, and a revision is no release.
-func hasProfile(tag string) bool {
-	var version [3]int
-
-	_, err := fmt.Sscanf(tag, "%d.%d.%d", &version[0], &version[1], &version[2])
-
-	return err == nil && slices.Compare(version[:], []int{0, 19, 1}) >= 0
 }
 
 // Image returns the reference of the ere-server image of a zkVM at tag.

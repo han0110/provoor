@@ -28,7 +28,7 @@ import (
 var testELF = []byte("test")
 
 const (
-	baselineFile     = "baseline.bin"
+	verifyingKeyFile = "program-vk.bin"
 	inProgressStatus = `"in_progress"`
 )
 
@@ -68,13 +68,13 @@ func startManager(t *testing.T, fake *fakeManager) *fakeManager {
 	}
 
 	if fake.servedVK == nil {
-		fake.servedVK = readFixture(t, baselineFile)
+		fake.servedVK = readFixture(t, verifyingKeyFile)
 	}
 
 	server := httptest.NewServer(fake.handler())
 	t.Cleanup(server.Close)
 
-	c, err := dial(t.Context(), server.URL, testELF, readFixture(t, baselineFile))
+	c, err := dial(t.Context(), server.URL, testELF, readFixture(t, verifyingKeyFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,8 @@ func (f *fakeManager) PublicValues() []byte { return readFixture(f.t, "public-va
 func (f *fakeManager) ProofBytes() int { return len(f.proof) }
 
 // The fixtures hold a warmup block proof of the stateless-validator-reth-openvm-v2.1.0-preview guest of
-// ere-guests v0.15.0, its manager baseline, and other-baseline.bin of the ethrex guest of the same release.
+// ere-guests v0.20.2 on OpenVM 2.x.0-preview.2, its verifying key, and other-program-vk.bin of the ethrex
+// guest of the same release.
 func readFixture(t *testing.T, name string) []byte {
 	t.Helper()
 
@@ -366,7 +367,7 @@ func TestStartBody(t *testing.T) {
 }
 
 func TestDialRejectsOtherVerifyingKey(t *testing.T) {
-	baseline, otherBaseline := readFixture(t, baselineFile), readFixture(t, "other-baseline.bin")
+	verifyingKey, otherVerifyingKey := readFixture(t, verifyingKeyFile), readFixture(t, "other-program-vk.bin")
 
 	digest := func(key []byte) string {
 		sum := sha256.Sum256(key)
@@ -380,12 +381,12 @@ func TestDialRejectsOtherVerifyingKey(t *testing.T) {
 		wantText []string
 		wantErr  error
 	}{
-		{name: "other key", elf: testELF, vk: otherBaseline, wantText: []string{digest(baseline), digest(otherBaseline)}},
-		{name: "program not in the loadout", elf: []byte("other"), vk: baseline, wantText: []string{"loadout"}},
-		{name: "malformed key", elf: testELF, vk: []byte("baseline"), wantErr: ereverifier.ErrDecodeProgramVK},
+		{name: "other key", elf: testELF, vk: otherVerifyingKey, wantText: []string{digest(verifyingKey), digest(otherVerifyingKey)}},
+		{name: "program not in the loadout", elf: []byte("other"), vk: verifyingKey, wantText: []string{"loadout"}},
+		{name: "malformed key", elf: testELF, vk: []byte("key"), wantErr: ereverifier.ErrDecodeProgramVK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer((&fakeManager{t: t, servedVK: baseline}).handler())
+			server := httptest.NewServer((&fakeManager{t: t, servedVK: verifyingKey}).handler())
 			defer server.Close()
 
 			_, err := Dial(t.Context(), slog.New(slog.DiscardHandler), server.URL, tc.elf, tc.vk)
@@ -461,19 +462,19 @@ func TestVerifyRejects(t *testing.T) {
 
 	tampered[len(tampered)/2] ^= 1
 	for _, tc := range []struct {
-		name     string
-		baseline string
-		proof    []byte
-		closed   bool
-		wantErrs []error // one of them
+		name         string
+		verifyingKey string
+		proof        []byte
+		closed       bool
+		wantErrs     []error // one of them
 	}{
-		{name: "another program", baseline: "other-baseline.bin", proof: readFixture(t, "proof.bin"), wantErrs: []error{ereverifier.ErrVerify}},
-		{name: "changed byte", baseline: baselineFile, proof: tampered, wantErrs: []error{ereverifier.ErrVerify, ereverifier.ErrDecodeProof}},
-		{name: "undecodable bytes", baseline: baselineFile, proof: []byte("not-an-encoded-proof"), wantErrs: []error{ereverifier.ErrDecodeProof}},
-		{name: "closed verifier", baseline: baselineFile, proof: readFixture(t, "proof.bin"), closed: true, wantErrs: []error{ereverifier.ErrNullPtr}},
+		{name: "another program", verifyingKey: "other-program-vk.bin", proof: readFixture(t, "proof.bin"), wantErrs: []error{ereverifier.ErrVerify}},
+		{name: "changed byte", verifyingKey: verifyingKeyFile, proof: tampered, wantErrs: []error{ereverifier.ErrVerify, ereverifier.ErrDecodeProof}},
+		{name: "undecodable bytes", verifyingKey: verifyingKeyFile, proof: []byte("not-an-encoded-proof"), wantErrs: []error{ereverifier.ErrDecodeProof}},
+		{name: "closed verifier", verifyingKey: verifyingKeyFile, proof: readFixture(t, "proof.bin"), closed: true, wantErrs: []error{ereverifier.ErrNullPtr}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			verifier, err := ereverifier.New(ereverifier.OpenVM, readFixture(t, tc.baseline))
+			verifier, err := ereverifier.New(ereverifier.OpenVM, readFixture(t, tc.verifyingKey))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,13 +37,14 @@ func TestTOMLCarriesTheSetKnobs(t *testing.T) {
 	}
 }
 
-// The stub mv logs each destination, so the test sees the install order.
+// The stub mv logs each destination, so the test sees the install order. The image of 2.1.0-preview
+// writes baseline.bin, which its manager serves from the program directory.
 func TestKeygenScript(t *testing.T) {
 	const (
 		convertFixtures = `#!/bin/sh
 [ "$FAIL" = 1 ] && exit 1
 while [ "$1" != --output-dir ]; do shift; done
-for file in program.vmexe app_pk agg_stark_pk baseline.bin; do echo new > "$2/$file"; done
+for file in program.vmexe app_pk agg_stark_pk "$KEY"; do echo new > "$2/$file"; done
 `
 		mv = `#!/bin/sh
 echo "$2" >> "$MV_LOG"
@@ -50,7 +52,14 @@ exec /bin/mv "$@"
 `
 	)
 
-	for _, fail := range []bool{false, true} {
+	for _, tc := range []struct {
+		key  string
+		fail bool
+	}{
+		{"program_vk.bin", false},
+		{"baseline.bin", false},
+		{"program_vk.bin", true},
+	} {
 		dir := t.TempDir()
 		artifacts := filepath.Join(dir, "artifacts")
 
@@ -74,19 +83,19 @@ exec /bin/mv "$@"
 		cmd.Dir = dir
 
 		cmd.Env = append(os.Environ(),
-			"PATH="+bin+":"+os.Getenv("PATH"), "TMPDIR="+dir, "MV_LOG="+mvLog,
+			"PATH="+bin+":"+os.Getenv("PATH"), "TMPDIR="+dir, "MV_LOG="+mvLog, "KEY="+tc.key,
 			"ARTIFACTS_DIR="+artifacts, "PROGRAM_NAME=program-x", "PROGRAM_VERSION=0", "GUEST_ELF=/guest.elf")
-		if fail {
+		if tc.fail {
 			cmd.Env = append(cmd.Env, "FAIL=1")
 		}
 
 		output, err := cmd.CombinedOutput()
-		baseline := filepath.Join(artifacts, "programs", "program-x", "0", "baseline.bin")
+		verifyingKey := filepath.Join(artifacts, "vk", "program-x.app_vm_vk.bin")
 
-		_, statErr := os.Stat(baseline)
-		if fail {
+		_, statErr := os.Stat(verifyingKey)
+		if tc.fail {
 			if err == nil || statErr == nil {
-				t.Errorf("a failed convert_fixtures gives err %v and a baseline stat error %v, want both", err, statErr)
+				t.Errorf("a failed convert_fixtures gives err %v and a verifying key stat error %v, want both", err, statErr)
 			}
 
 			continue
@@ -101,8 +110,14 @@ exec /bin/mv "$@"
 			t.Fatal(err)
 		}
 
-		if lines := strings.Fields(string(installs)); lines[len(lines)-1] != baseline {
-			t.Errorf("installs = %v, want %s last", lines, baseline)
+		lines := strings.Fields(string(installs))
+		if lines[len(lines)-1] != verifyingKey {
+			t.Errorf("installs = %v, want %s last", lines, verifyingKey)
+		}
+
+		baseline := filepath.Join(artifacts, "programs", "program-x", "0", "baseline.bin")
+		if tc.key == "baseline.bin" && !slices.Contains(lines, baseline) {
+			t.Errorf("installs = %v, want %s for the manager of 2.1.0-preview", lines, baseline)
 		}
 
 		if pk, err := os.ReadFile(filepath.Join(artifacts, "app_pk")); err != nil || string(pk) != "old\n" {

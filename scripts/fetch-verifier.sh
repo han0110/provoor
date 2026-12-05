@@ -3,12 +3,17 @@
 set -euo pipefail
 
 # Downloads the ere verifier static library and header into the directory the
-# cgo directives of pkg/ereverifier resolve against. The digest of every
-# published archive is pinned here, because a release asset can be replaced
-# after it is published.
+# cgo directives of pkg/ereverifier resolve against. zkvm-version.json pins
+# the ere version and the digest of every published archive, because a
+# release asset can be replaced after it is published.
+#
+# The ere version is a release tag or a full commit of the ere master branch.
+# A commit selects the artifact that the release-bindings workflow of ere
+# built for it, which needs an authenticated gh.
 
-ERE_VERSION=v0.20.2
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSIONS="${REPO_DIR}/zkvm-version.json"
+ERE_VERSION="$(jq -er .ere "${VERSIONS}")"
 LIB_DIR="${REPO_DIR}/pkg/ereverifier/lib"
 
 case "$(uname -s)" in
@@ -23,14 +28,14 @@ case "$(uname -m)" in
 esac
 
 case "${os}-${arch}" in
-    linux-amd64)  DIGEST=c51b01524c97d08bea7d2e4917adf643225b6d201b2d1e6b1b662a7c6355c7f5 ;;
-    linux-arm64)  DIGEST=aff72b8f477314a6c189d417407bc70670536f1f42c3c807d3d5c01c62b64806 ;;
-    darwin-arm64) DIGEST=66f0b7a00c5b1439976058d5b6ecf28645db989635222e492ba10960da788b08 ;;
+    linux-amd64)  TARGET=x86_64-unknown-linux-gnu ;;
+    linux-arm64)  TARGET=aarch64-unknown-linux-gnu ;;
+    darwin-arm64) TARGET=aarch64-apple-darwin ;;
     *)            echo "ere ${ERE_VERSION} publishes no ${os}-${arch} verifier" >&2; exit 1 ;;
 esac
+DIGEST="$(jq -er --arg target "${TARGET}" '."ere-verifier-sha256"[$target]' "${VERSIONS}")"
 
 ARCHIVE="libere_verifier_c.${os}-${arch}.tar.gz"
-URL="https://github.com/eth-act/ere/releases/download/${ERE_VERSION}/${ARCHIVE}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -47,7 +52,17 @@ else
 fi
 
 echo "fetching ${ARCHIVE} from ere ${ERE_VERSION}" >&2
-curl -fsSL "${URL}" -o "${WORK_DIR}/${ARCHIVE}"
+if [[ "${ERE_VERSION}" =~ ^[0-9a-f]{40}$ ]]; then
+    # The workflow names each artifact after its target, and the artifact holds the archive.
+    RUN_ID="$(gh run list --repo eth-act/ere --workflow release-bindings.yml --commit "${ERE_VERSION}" --limit 1 --json databaseId --jq '.[].databaseId')"
+    if [[ -z "${RUN_ID}" ]]; then
+        echo "ere has no release-bindings run for commit ${ERE_VERSION}" >&2
+        exit 1
+    fi
+    gh run download "${RUN_ID}" --repo eth-act/ere --name "${TARGET}" --dir "${WORK_DIR}"
+else
+    curl -fsSL "https://github.com/eth-act/ere/releases/download/${ERE_VERSION}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+fi
 FOUND="$(digest_of "${WORK_DIR}/${ARCHIVE}")"
 if [[ "${FOUND}" != "${DIGEST}" ]]; then
     echo "${ARCHIVE} hashes to ${FOUND}, expected the pinned ${DIGEST}" >&2

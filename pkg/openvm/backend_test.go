@@ -46,9 +46,9 @@ func TestServicesRejectUnknownGPU(t *testing.T) {
 	}
 }
 
-// artifactsDaemon plays the probe job over the baselines and a keygen job that derives the program of its
+// artifactsDaemon plays the probe job over the verifying keys and a keygen job that derives the program of its
 // PROGRAM_NAME, and counts the keygen runs of each program.
-func artifactsDaemon(t *testing.T, cfg *Config, baselines map[string]string, keygens map[string]int) *dockertest.Daemon {
+func artifactsDaemon(t *testing.T, cfg *Config, digests map[string]string, keygens map[string]int) *dockertest.Daemon {
 	t.Helper()
 
 	daemon := dockertest.New()
@@ -58,7 +58,7 @@ func artifactsDaemon(t *testing.T, cfg *Config, baselines map[string]string, key
 			var lines []string
 
 			for _, entry := range cfg.programs {
-				if digest, ok := baselines[entry.name]; ok {
+				if digest, ok := digests[entry.name]; ok {
 					lines = append(lines, entry.name+" "+digest)
 				}
 			}
@@ -77,7 +77,7 @@ func artifactsDaemon(t *testing.T, cfg *Config, baselines map[string]string, key
 			entry := cfg.programs[i]
 			keygens[entry.name]++
 
-			artifacts := mount.Mount{Type: mount.TypeVolume, Source: "provoor-openvm-artifacts-2.1.0-preview", Target: artifactsDir}
+			artifacts := mount.Mount{Type: mount.TypeVolume, Source: "provoor-openvm-artifacts-2.x.0-preview.2", Target: artifactsDir}
 			if !slices.Contains(host.Mounts, artifacts) {
 				t.Errorf("keygen mounts = %+v, want the writable %+v", host.Mounts, artifacts)
 			}
@@ -90,7 +90,7 @@ func artifactsDaemon(t *testing.T, cfg *Config, baselines map[string]string, key
 				t.Errorf("keygen files = %v, want the guest ELF of %s at %s", slices.Collect(maps.Keys(files)), entry.name, guestELFPath)
 			}
 
-			baselines[entry.name] = sha256Hex(entry.verifyingKey)
+			digests[entry.name] = sha256Hex(entry.verifyingKey)
 
 			return 0, "keygen done"
 		}
@@ -107,7 +107,7 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Each case seeds the baselines present before Prepare.
+// Each case seeds the verifying key digests present before Prepare.
 func TestPrepare(t *testing.T) {
 	cfg := minimal(t)
 	cfg.Guests = append(cfg.Guests, deploy.Guest{ELF: "/guests/b.elf", VK: "/guests/b.vk"})
@@ -117,10 +117,10 @@ func TestPrepare(t *testing.T) {
 
 	vkA, vkB, other := sha256Hex(cfg.programs[0].verifyingKey), sha256Hex(cfg.programs[1].verifyingKey), sha256Hex([]byte("other"))
 	for _, tc := range []struct {
-		name      string
-		baselines map[string]string
-		keygens   map[string]int
-		wantErr   bool
+		name    string
+		digests map[string]string
+		keygens map[string]int
+		wantErr bool
 	}{
 		{"none", map[string]string{}, map[string]int{a: 1, b: 1}, false},
 		{"one", map[string]string{a: vkA}, map[string]int{b: 1}, false},
@@ -129,7 +129,7 @@ func TestPrepare(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keygens := map[string]int{}
-			daemon := artifactsDaemon(t, cfg, tc.baselines, keygens)
+			daemon := artifactsDaemon(t, cfg, tc.digests, keygens)
 
 			var out bytes.Buffer
 
@@ -147,11 +147,11 @@ func TestPrepare(t *testing.T) {
 			}
 
 			if err != nil || !strings.Contains(out.String(), `msg="Keysets match the configured vk"`) {
-				t.Fatalf("Prepare = %v, want each baseline checked\n%s", err, out.String())
+				t.Fatalf("Prepare = %v, want each verifying key checked\n%s", err, out.String())
 			}
 
 			snapshot := daemon.Snapshot()
-			if volume := snapshot["volume/provoor-openvm-artifacts-2.1.0-preview"]; volume[docker.Label] != string(role) {
+			if volume := snapshot["volume/provoor-openvm-artifacts-2.x.0-preview.2"]; volume[docker.Label] != string(role) {
 				t.Errorf("artifacts volume labels = %v, want the openvm role", volume)
 			}
 

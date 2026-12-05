@@ -88,14 +88,15 @@ Run `scripts/benchmarkoor.sh run` on the coordinator host, so the stateless inpu
 
 The `zkvm` and `zkvm_version` labels select the ere-server image through `ereVersions` in `pkg/ereserver/client.go`. ere v0.19.1 is the first release with profiles, so older zkVM versions have no profile image.
 
-| `zkvm`   | `zkvm_version`   | Image                                          | Profile |
-| -------- | ---------------- | ---------------------------------------------- | ------- |
-| `openvm` | `v2.1.0-preview` | `ghcr.io/eth-act/ere/ere-server-openvm:0.19.4` | yes     |
-| `zisk`   | `v1.2.0-alpha`   | `ghcr.io/eth-act/ere/ere-server-zisk:0.18.0`   | no      |
-| `zisk`   | `v1.3.0-alpha`   | `ghcr.io/eth-act/ere/ere-server-zisk:77e2aae`  | no      |
-| `zisk`   | `v1.3.1-alpha`   | `ghcr.io/eth-act/ere/ere-server-zisk:0.19.2`   | yes     |
-| `zisk`   | `v1.3.2-alpha`   | `ghcr.io/eth-act/ere/ere-server-zisk:0.19.4`   | yes     |
-| `zisk`   | `v1.4.0-alpha`   | `ghcr.io/eth-act/ere/ere-server-zisk:0.20.2`   | yes     |
+| `zkvm`   | `zkvm_version`     | Image                                           | Profile |
+| -------- | ------------------ | ----------------------------------------------- | ------- |
+| `openvm` | `v2.1.0-preview`   | `ghcr.io/eth-act/ere/ere-server-openvm:0.19.4`  | yes     |
+| `openvm` | `v2.x.0-preview.2` | `ghcr.io/eth-act/ere/ere-server-openvm:87484e2` | yes     |
+| `zisk`   | `v1.2.0-alpha`     | `ghcr.io/eth-act/ere/ere-server-zisk:0.18.0`    | no      |
+| `zisk`   | `v1.3.0-alpha`     | `ghcr.io/eth-act/ere/ere-server-zisk:77e2aae`   | no      |
+| `zisk`   | `v1.3.1-alpha`     | `ghcr.io/eth-act/ere/ere-server-zisk:0.19.2`    | yes     |
+| `zisk`   | `v1.3.2-alpha`     | `ghcr.io/eth-act/ere/ere-server-zisk:0.19.4`    | yes     |
+| `zisk`   | `v1.4.0-alpha`     | `ghcr.io/eth-act/ere/ere-server-zisk:0.20.2`    | yes     |
 
 ## Publish results
 

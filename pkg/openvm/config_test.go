@@ -9,10 +9,10 @@ import (
 
 const minimalConfig = `
 zkvm: openvm
-zkvm_version: 2.1.0-preview
+zkvm_version: 2.x.0-preview.2
 guests:
-  - elf: /guests/stateless-validator-ethrex-openvm-v2.1.0-preview.elf
-    vk: /guests/stateless-validator-ethrex-openvm-v2.1.0-preview.vk
+  - elf: /guests/stateless-validator-ethrex-openvm-v2.x.0-preview.2.elf
+    vk: /guests/stateless-validator-ethrex-openvm-v2.x.0-preview.2.vk
 coordinator:
   ssh: user@10.0.0.1
   ip: 10.0.0.1
@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 		prover                      ProverConfig
 	}{
 		{
-			name: "defaults", image: "ghcr.io/han0110/provoor/openvm", imageTag: "2.1.0-preview",
+			name: "defaults", image: "ghcr.io/han0110/provoor/openvm", imageTag: "2.x.0-preview.2",
 			prover: ProverConfig{AppProvers: 2, LeafProvers: 2, InternalProvers: 1, TimeoutSecs: 600, ShmSizeGB: 2, SegmentMemory: 15 << 30},
 		},
 		{
@@ -59,8 +59,8 @@ func TestLoadDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A tag names the image alone, so the volumes stay keyed on the release.
-		if cfg.Image != tc.image || cfg.ImageTag != tc.imageTag || cfg.ZkvmVersion != "2.1.0-preview" || cfg.Prover != tc.prover {
-			t.Errorf("%s: image %s:%s, version %s, prover %+v, want %s:%s, 2.1.0-preview, %+v",
+		if cfg.Image != tc.image || cfg.ImageTag != tc.imageTag || cfg.ZkvmVersion != "2.x.0-preview.2" || cfg.Prover != tc.prover {
+			t.Errorf("%s: image %s:%s, version %s, prover %+v, want %s:%s, 2.x.0-preview.2, %+v",
 				tc.name, cfg.Image, cfg.ImageTag, cfg.ZkvmVersion, cfg.Prover, tc.image, tc.imageTag, tc.prover)
 		}
 	}

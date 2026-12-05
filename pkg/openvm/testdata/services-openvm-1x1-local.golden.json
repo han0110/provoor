@@ -13,7 +13,7 @@
           "NO_COLOR=1",
           "EDGE_PROGRAMS=[{\"name\":\"program-a8cb7253db7d92be\",\"version\":0}]"
         ],
-        "Image": "ghcr.io/han0110/provoor/openvm:2.1.0-preview",
+        "Image": "ghcr.io/han0110/provoor/openvm:2.x.0-preview.2",
         "Volumes": {
           "/data/metrics": {},
           "/var/tmp/openvm-final-proofs": {}
@@ -29,7 +29,7 @@
         "Mounts": [
           {
             "ReadOnly": true,
-            "Source": "provoor-openvm-artifacts-2.1.0-preview",
+            "Source": "provoor-openvm-artifacts-2.x.0-preview.2",
             "Target": "/data/artifacts",
             "Type": "volume"
           }
@@ -97,7 +97,7 @@
           "EDGE_PROGRAMS=[{\"name\":\"program-a8cb7253db7d92be\",\"version\":0}]",
           "OPENVM_RVR_NATIVE_CACHE_DIR=/var/cache/openvm-rvr"
         ],
-        "Image": "ghcr.io/han0110/provoor/openvm:2.1.0-preview"
+        "Image": "ghcr.io/han0110/provoor/openvm:2.x.0-preview.2"
       },
       "HostConfig": {
         "CapAdd": [
@@ -125,12 +125,12 @@
         "Mounts": [
           {
             "ReadOnly": true,
-            "Source": "provoor-openvm-artifacts-2.1.0-preview",
+            "Source": "provoor-openvm-artifacts-2.x.0-preview.2",
             "Target": "/data/artifacts",
             "Type": "volume"
           },
           {
-            "Source": "provoor-openvm-rvr-cache-2.1.0-preview",
+            "Source": "provoor-openvm-rvr-cache-2.x.0-preview.2",
             "Target": "/var/cache/openvm-rvr",
             "Type": "volume"
           }

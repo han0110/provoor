@@ -11,7 +11,9 @@ The build needs Go 1.26.11 or later and a C compiler for the cgo link of the ere
 | `make tidy`           | `go mod tidy`                                                                |
 | `make docker-build`   | the provoor image from `dockers/Dockerfile`                                  |
 
-- `make build`, `make test`, and `make lint` download the pinned ere verifier when it is missing or when `ERE_VERSION` in `scripts/fetch-verifier.sh` changes. A stale verifier rejects the proofs of a current cluster.
+- `make build`, `make test`, and `make lint` download the pinned ere verifier when it is missing or when `zkvm-version.json` changes. A stale verifier rejects the proofs of a current cluster.
+- `zkvm-version.json` holds the ere version with the digests of its verifier archives, and the zkVM version of each cluster image. `scripts/fetch-verifier.sh` and the `publish-zkvm-image` workflow read it with `jq`.
+- The `ere` entry is a release tag or a full commit of the ere master branch. A commit downloads the artifact of the ere `release-bindings` workflow, which needs an authenticated `gh`.
 - `scripts/build.sh benchmarkoor` force-resets the submodules, so it discards uncommitted work in them.
 - `go test ./pkg/deploy/ -tags dockergpu -timeout 10m` runs the real exporters on an idle local GPU. CI does not run it.
 - `golangci-lint run ./...` lints the full tree.
