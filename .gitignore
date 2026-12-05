@@ -11,5 +11,5 @@ benchmarkoor.db
 examples/*.yaml
 !examples/*.example.yaml
 
-# The verifier library is a release asset scripts/fetch-verifier.sh downloads.
+# scripts/fetch-verifier.sh downloads the verifier library.
 pkg/ereverifier/lib/

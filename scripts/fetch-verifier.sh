@@ -54,9 +54,9 @@ fi
 echo "fetching ${ARCHIVE} from ere ${ERE_VERSION}" >&2
 if [[ "${ERE_VERSION}" =~ ^[0-9a-f]{40}$ ]]; then
     # The workflow names each artifact after its target, and the artifact holds the archive.
-    RUN_ID="$(gh run list --repo eth-act/ere --workflow release-bindings.yml --commit "${ERE_VERSION}" --limit 1 --json databaseId --jq '.[].databaseId')"
+    RUN_ID="$(gh run list --repo eth-act/ere --workflow release-bindings.yml --commit "${ERE_VERSION}" --event push --status success --limit 1 --json databaseId --jq '.[].databaseId')"
     if [[ -z "${RUN_ID}" ]]; then
-        echo "ere has no release-bindings run for commit ${ERE_VERSION}" >&2
+        echo "ere has no successful release-bindings run for commit ${ERE_VERSION}" >&2
         exit 1
     fi
     gh run download "${RUN_ID}" --repo eth-act/ere --name "${TARGET}" --dir "${WORK_DIR}"

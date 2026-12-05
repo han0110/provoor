@@ -54,7 +54,7 @@ Run `scripts/benchmarkoor.sh run` on the coordinator host, so the stateless inpu
 
 - At startup the forwarder proves a warmup block, the 60M gas PUSH28 block of `tests-zkevm-benchmark@v21.0.7`, so each worker pays its one-time costs before the first measured proof. It listens only after the warmup, so the run configurations set `ready_timeout: 15m`.
 - One proof runs at a time. A cluster error answers JSON-RPC error `-32000`.
-- The forwarder verifies each proof with the ere verifier against the `.vk` beside the guest ELF. A test passes only when the verified public values match the expected output.
+- The forwarder verifies each proof with the ere verifier against the key of `--vk`. A test passes only when the verified public values match the expected output.
 - `up` and `serve` check the key derived from the ELF against the configured one at startup. A mismatch stops both before the first measured proof.
 - The benchmarkoor fork reads `statelessInputBytes` and `statelessOutputBytes` of the EEST fixture as the input and the expected output.
 - After a failed proof the forwarder proves the warmup block again, so the next test starts on a recovered cluster.

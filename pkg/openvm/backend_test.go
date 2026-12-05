@@ -107,6 +107,39 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The verifying key marks a complete keyset, so a failed keygen must not leave it.
+func TestPrepareRemovesFailedKeyset(t *testing.T) {
+	cfg := resolved(minimal(t))
+
+	var cleanup string
+
+	daemon := dockertest.New()
+	daemon.OnRun(func(name string, cmd []string) (int, string) {
+		switch {
+		case name == keygenContainer+"-probe":
+			return 0, ""
+		case strings.HasPrefix(cmd[2], "rm -rf "):
+			cleanup = cmd[2]
+
+			return 0, ""
+		}
+
+		return 1, "keygen failed"
+	})
+
+	logger := slog.New(slog.DiscardHandler)
+	if err := cfg.Prepare(context.Background(), logger, docker.New("user@10.0.0.1", daemon), docker.NewOutput(&bytes.Buffer{})); err == nil {
+		t.Fatal("Prepare with a failed keygen = nil, want the error")
+	}
+
+	name := cfg.programs[0].name
+	for _, path := range []string{artifactsDir + "/programs/" + name, artifactsDir + "/vk/" + name + ".app_vm_vk.bin"} {
+		if !strings.Contains(cleanup, `"`+path+`"`) {
+			t.Errorf("cleanup = %q, want it to remove %s", cleanup, path)
+		}
+	}
+}
+
 // Each case seeds the verifying key digests present before Prepare.
 func TestPrepare(t *testing.T) {
 	cfg := minimal(t)

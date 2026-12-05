@@ -142,7 +142,7 @@ func (cfg *Config) verifyingKeyDigests(ctx context.Context, host *docker.Host) (
 	return digests, nil
 }
 
-// A failed keygen removes the partial program directory, so the next up retries it.
+// A failed keygen removes the verifying key and the partial program directory, so the next up retries it.
 // Keygen writes the shared proving keys only after it succeeds.
 func (cfg *Config) runKeygen(ctx context.Context, logger *slog.Logger, host *docker.Host, entry *program, out *docker.Output) error {
 	node := docker.HostName(host.SSH)
@@ -154,7 +154,7 @@ func (cfg *Config) runKeygen(ctx context.Context, logger *slog.Logger, host *doc
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 
-		cleanup := artifactsShellSpec(cfg, keygenContainer, fmt.Sprintf(`rm -rf "%s/programs/%s"`, artifactsDir, entry.name), false)
+		cleanup := artifactsShellSpec(cfg, keygenContainer, fmt.Sprintf(`rm -rf "%[1]s/vk/%[2]s.app_vm_vk.bin" "%[1]s/programs/%[2]s"`, artifactsDir, entry.name), false)
 		_ = host.Run(cleanupCtx, &cleanup, io.Discard)
 
 		return fmt.Errorf("keygen for %s on %s: %w", entry.name, node, err)
