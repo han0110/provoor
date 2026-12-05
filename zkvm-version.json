@@ -1,0 +1,10 @@
+{
+  "ere": "87484e2b3e9cd195056562e1b9c98c119aa91450",
+  "ere-verifier-sha256": {
+    "aarch64-apple-darwin": "4c3faa720ec42910007c441e1fb2e23c2da040c379f6cc655ae39200343c57c3",
+    "aarch64-unknown-linux-gnu": "0a8bebaddd4ce604ebe5a2244b2a4a244873bd645f47fcdaa72fcc5f41c8dfe5",
+    "x86_64-unknown-linux-gnu": "231ece49f9a5056d7693a59050b108134336ce00d0f6e818014c806db45b7828"
+  },
+  "openvm": "v2.x.0-preview.2",
+  "zisk": "v1.4.0-alpha"
+}

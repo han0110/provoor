@@ -35,8 +35,11 @@ jobs:
       run: |
         curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/v2.14.0/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.14.0
 
+    # A commit pin of the ere verifier is a workflow artifact of ere, which gh downloads with a token.
     - name: Run build
       run: make build
+      env:
+        GH_TOKEN: ${{ github.token }}
 
     - name: Check go mod tidy
       run: |
@@ -76,3 +79,5 @@ jobs:
     # cgo needs the verifier header, which the build fetches.
     - name: Run govulncheck
       run: make build && govulncheck ./...
+      env:
+        GH_TOKEN: ${{ github.token }}

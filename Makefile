@@ -30,10 +30,10 @@ tidy:
 	go mod tidy
 
 ## docker-build: Build the provoor image from dockers/Dockerfile
-docker-build:
+docker-build: $(VERIFIER)
 	docker build -f dockers/Dockerfile .
 
-# cgo links the ere verifier. A change of the pin in the script fetches it again.
-$(VERIFIER): scripts/fetch-verifier.sh
+# cgo links the ere verifier. A change of the script or of the pin in zkvm-version.json fetches it again.
+$(VERIFIER): scripts/fetch-verifier.sh zkvm-version.json
 	scripts/fetch-verifier.sh
 	@touch $@

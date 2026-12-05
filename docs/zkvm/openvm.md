@@ -4,11 +4,11 @@
 
 ## Examples
 
-| Example file                             | Hosts and GPUs                                                                | zkVM version    |
-| ---------------------------------------- | ----------------------------------------------------------------------------- | --------------- |
-| `examples/openvm-4x4.example.yaml`       | four hosts with four GPUs each, one worker per GPU, the coordinator on node 1 | `2.1.0-preview` |
-| `examples/openvm-2x4.example.yaml`       | nodes 1 and 2 with four GPUs each, the coordinator on node 1                  | `2.1.0-preview` |
-| `examples/openvm-1x1-local.example.yaml` | GPU 0 of the local Docker daemon, which also runs the coordinator             | `2.1.0-preview` |
+| Example file                             | Hosts and GPUs                                                                | zkVM version      |
+| ---------------------------------------- | ----------------------------------------------------------------------------- | ----------------- |
+| `examples/openvm-4x4.example.yaml`       | four hosts with four GPUs each, one worker per GPU, the coordinator on node 1 | `2.x.0-preview.2` |
+| `examples/openvm-2x4.example.yaml`       | nodes 1 and 2 with four GPUs each, the coordinator on node 1                  | `2.x.0-preview.2` |
+| `examples/openvm-1x1-local.example.yaml` | GPU 0 of the local Docker daemon, which also runs the coordinator             | `2.x.0-preview.2` |
 
 ## Up and down
 
@@ -23,13 +23,13 @@
 | 5. Start the telemetry sidecars                                           | each sidecar host                    | `provoor-dcgm-<host>`, `provoor-node-<host>` | ports 9401, 9402                                                                                                             |
 
 - `up` skips step 2 on a host where an `openvm-worker-<gpu>` runs, because keygen needs the GPUs that the worker holds.
-- Keygen writes `baseline.bin` last for each guest. A guest without `baseline.bin` gets keygen again.
+- Keygen writes `vk/<name>.app_vm_vk.bin` last for each guest. A guest without this file gets keygen again.
 
 `down` removes every `openvm-worker-<gpu>`, the coordinator with its anonymous volumes, and the sidecars. It keeps the named volumes and the journald logs, so the next `up` skips keygen. `down --volumes` also removes the named volumes.
 
 ## Image
 
-- `dockers/zkvm/Dockerfile.openvm` builds `edge-manager` and `edge-worker` from han0110/axiom-edge `ea40213d` and copies `convert_fixtures` from that build. The worker carries the features `cuda,jemalloc,parallel,rvr` for CUDA architecture 120.
+- `dockers/zkvm/Dockerfile.openvm` builds `edge-manager` and `edge-worker` from han0110/axiom-edge `1bd932f7` and copies `convert_fixtures` from that build. The worker carries the features `cuda,jemalloc,parallel,rvr` for CUDA architecture 120.
 - The entrypoint runs `edge-manager`, `edge-worker`, or any other container command under `tini`.
 - The default `RUSTFLAGS` is `-Ctarget-cpu=native`. The `publish-zkvm-image` workflow passes `RUSTFLAGS=`, which overrides it.
 
@@ -47,14 +47,14 @@
 | `openvm-coordinator`  | `edge-manager`                                                           | on-failure                  |
 | `openvm-worker-<gpu>` | `edge-worker` on one GPU with an even `cpuset` share of the host's CPUs  | on-failure                  |
 | `openvm-keygen`       | one-off per guest per host, `convert_fixtures keygen`                    | none, removed after the run |
-| `openvm-keygen-probe` | one-off, lists and digests the baselines in the artifacts volume         | none, removed after the run |
+| `openvm-keygen-probe` | one-off, lists and digests the verifying keys in the artifacts volume    | none, removed after the run |
 | `provoor-facts`       | one-off on every host, reads the CPU and GPU counts and the ports in use | none, removed after the run |
 
 ## Volumes
 
 | Volume                                    | Mount point                    | Holds                                                                                                                                                         |
 | ----------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `provoor-openvm-artifacts-<zkvm_version>` | `/data/artifacts`              | `programs/<name>/0/program.vmexe`, `programs/<name>/0/baseline.bin`, and the shared `app_pk` and `agg_stark_pk`, read-only in the coordinator and the workers |
+| `provoor-openvm-artifacts-<zkvm_version>` | `/data/artifacts`              | `programs/<name>/0/program.vmexe`, `vk/<name>.app_vm_vk.bin`, and the shared `app_pk` and `agg_stark_pk`, read-only in the coordinator and the workers       |
 | `provoor-openvm-rvr-cache-<zkvm_version>` | `/var/cache/openvm-rvr`        | the native compile cache of the workers                                                                                                                       |
 | anonymous                                 | `/var/tmp/openvm-final-proofs` | the final proofs the coordinator persists, removed with the coordinator container                                                                             |
 | anonymous                                 | `/data/metrics`                | the metrics the coordinator writes, removed with the coordinator container                                                                                    |

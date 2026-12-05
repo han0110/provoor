@@ -36,14 +36,14 @@ jobs:
         env:
           ZKVM: ${{ inputs.zkvm }}
         run: |
+          version="$(jq -er --arg zkvm "${ZKVM}" '.[$zkvm] | ltrimstr("v")' zkvm-version.json)"
+          echo "tag=${version}" >> "${GITHUB_OUTPUT}"
           case "${ZKVM}" in
             openvm)
-              echo "tag=2.1.0-preview" >> "${GITHUB_OUTPUT}"
               echo "build-args=RUSTFLAGS=" >> "${GITHUB_OUTPUT}"
               ;;
             zisk)
-              echo "tag=1.4.0-alpha" >> "${GITHUB_OUTPUT}"
-              echo "build-args=" >> "${GITHUB_OUTPUT}"
+              echo "build-args=ZISK_VERSION=${version}" >> "${GITHUB_OUTPUT}"
               ;;
           esac
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

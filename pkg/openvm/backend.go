@@ -69,12 +69,12 @@ func (cfg *Config) Resolve(ctx context.Context) error {
 }
 
 // Prepare derives and checks the keysets of a host. Keygen is deterministic, so no bytes cross hosts, and
-// the coordinator host needs the keysets too, since the manager serves each baseline as the verifying key.
+// the coordinator host needs the keysets too, since the manager serves the verifying key of each program.
 func (cfg *Config) Prepare(ctx context.Context, logger *slog.Logger, host *docker.Host, out *docker.Output) error {
 	node := docker.HostName(host.SSH)
 	logger = logger.With(slog.String("volume", artifactsVolume(cfg.ZkvmVersion)))
 
-	digests, err := cfg.baselineDigests(ctx, host)
+	digests, err := cfg.verifyingKeyDigests(ctx, host)
 	if err != nil {
 		return err
 	}
@@ -96,14 +96,14 @@ func (cfg *Config) Prepare(ctx context.Context, logger *slog.Logger, host *docke
 
 	if keygens == 0 {
 		logger.Info("Keysets already in volume")
-	} else if digests, err = cfg.baselineDigests(ctx, host); err != nil {
+	} else if digests, err = cfg.verifyingKeyDigests(ctx, host); err != nil {
 		return err
 	}
 	// A mismatch means the vk does not belong to the ELF, or the image derives another keyset.
 	for _, entry := range cfg.programs {
 		configured := sha256.Sum256(entry.verifyingKey)
 		if want := hex.EncodeToString(configured[:]); digests[entry.name] != want {
-			return fmt.Errorf("program %s on %s derived a baseline of sha256 %q, the vk configured for %s hashes to %s",
+			return fmt.Errorf("program %s on %s derived a verifying key of sha256 %q, the vk configured for %s hashes to %s",
 				entry.name, node, digests[entry.name], entry.source, want)
 		}
 	}
@@ -113,16 +113,16 @@ func (cfg *Config) Prepare(ctx context.Context, logger *slog.Logger, host *docke
 	return nil
 }
 
-// Keygen moves baseline.bin last, so its presence marks a complete keyset.
-func (cfg *Config) baselineDigests(ctx context.Context, host *docker.Host) (map[string]string, error) {
+// Keygen moves the verifying key last, so its presence marks a complete keyset.
+func (cfg *Config) verifyingKeyDigests(ctx context.Context, host *docker.Host) (map[string]string, error) {
 	names := make([]string, len(cfg.programs))
 	for i, entry := range cfg.programs {
 		names[i] = entry.name
 	}
 
 	script := fmt.Sprintf(
-		`set -e; for name in %s; do baseline="%s/programs/${name}/%d/baseline.bin"; [ -e "${baseline}" ] || continue; digest=$(sha256sum < "${baseline}"); echo "${name} ${digest%%%% *}"; done`,
-		strings.Join(names, " "), artifactsDir, programVersion)
+		`set -e; for name in %s; do vk="%s/vk/${name}.app_vm_vk.bin"; [ -e "${vk}" ] || continue; digest=$(sha256sum < "${vk}"); echo "${name} ${digest%%%% *}"; done`,
+		strings.Join(names, " "), artifactsDir)
 
 	var output bytes.Buffer
 
@@ -142,7 +142,7 @@ func (cfg *Config) baselineDigests(ctx context.Context, host *docker.Host) (map[
 	return digests, nil
 }
 
-// A failed keygen removes the partial program directory, so the next up retries it.
+// A failed keygen removes the verifying key and the partial program directory, so the next up retries it.
 // Keygen writes the shared proving keys only after it succeeds.
 func (cfg *Config) runKeygen(ctx context.Context, logger *slog.Logger, host *docker.Host, entry *program, out *docker.Output) error {
 	node := docker.HostName(host.SSH)
@@ -154,7 +154,7 @@ func (cfg *Config) runKeygen(ctx context.Context, logger *slog.Logger, host *doc
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 
-		cleanup := artifactsShellSpec(cfg, keygenContainer, fmt.Sprintf(`rm -rf "%s/programs/%s"`, artifactsDir, entry.name), false)
+		cleanup := artifactsShellSpec(cfg, keygenContainer, fmt.Sprintf(`rm -rf "%[1]s/vk/%[2]s.app_vm_vk.bin" "%[1]s/programs/%[2]s"`, artifactsDir, entry.name), false)
 		_ = host.Run(cleanupCtx, &cleanup, io.Discard)
 
 		return fmt.Errorf("keygen for %s on %s: %w", entry.name, node, err)
